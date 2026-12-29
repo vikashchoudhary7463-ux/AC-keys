@@ -419,6 +419,6 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           path: AC-Keys-unsigned.ipa
-          archive: false
+          archive: true
           if-no-files-found: error
           retention-days: 7
