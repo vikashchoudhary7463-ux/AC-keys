@@ -1,0 +1,424 @@
+# AC Keys. Standalone build. Save as .github/workflows/ac-keys.yml
+# Includes source changes, input tests and Mac build script. No game data.
+name: Build AC Keys
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    steps:
+      - name: Prepare build tools
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+      - name: Write the keyboard extension and build scripts
+        shell: bash
+        run: |
+          mkdir -p tests
+          cat > ACDriveKeys.h <<'AC_KEYS_HEADER'
+          /* AC Keys / 2026. Original keyboard input extension. SPDX-License-Identifier: GPL-3.0-or-later */
+          #ifndef AC_DRIVE_KEYS_H
+          #define AC_DRIVE_KEYS_H
+          #include <math.h>
+          #include <stdbool.h>
+          #include <stdint.h>
+          #ifdef __OBJC__
+          #import <GameController/GameController.h>
+          #import "ios_bridge.h"
+          #endif
+
+          enum {
+              AK_LEFT = 1u << 0, AK_RIGHT = 1u << 1, AK_GAS = 1u << 2,
+              AK_BRAKE = 1u << 3, AK_HANDBRAKE = 1u << 4, AK_UP = 1u << 5,
+              AK_DOWN = 1u << 6, AK_CAMERA = 1u << 7, AK_MENU = 1u << 8
+          };
+          typedef struct {
+              float axis;
+              unsigned previous, blocked;
+              bool active;
+          } AKState;
+
+          static inline float AKAdvance(float current, float target, float step) {
+              if (target > current) return fminf(target, current + step);
+              return fmaxf(target, current - step);
+          }
+
+          /* Called once per display frame after the stock touch/controller poll.
+           * Each continuous control only takes ownership while used. The one-shot
+           * fields are pulses. The caller supplies the normal, fresh input per frame.
+           */
+          static inline bool AKMerge(AKState *keys, ACIosInputState *io, unsigned mask,
+                                     bool available, double elapsed, float kph, float sensitivity) {
+              if (!available) {
+                  *keys = (AKState){0};
+                  return false;
+              }
+              if (!keys->active) {
+                  keys->active = true;
+                  keys->blocked = mask;  /* Release keys carried over from a menu/app change. */
+              }
+              keys->blocked &= mask;
+              mask &= ~keys->blocked;
+              unsigned pressed = mask & ~keys->previous;
+              keys->previous = mask;
+
+              if (pressed & AK_MENU) {
+                  *keys = (AKState){0};
+                  *io = (ACIosInputState){0};
+                  return true;
+              }
+
+              float dt = fminf(0.05f, fmaxf(0.f, (float)elapsed));
+              float speed = fminf(300.f, fabsf(kph));
+              float gain = fminf(2.f, fmaxf(0.5f, sensitivity));
+              float direction = (float)(!!(mask & AK_RIGHT) - !!(mask & AK_LEFT));
+              /* High-speed taps are gentler. Full lock stays available at all speeds.
+               * Use the remainder of the frame after counter-steering through zero. */
+              if (direction == 0 || direction * keys->axis < 0.f) {
+                  float tToCenter = fabsf(keys->axis) / 7.5f;
+                  keys->axis = AKAdvance(keys->axis, 0.f, 7.5f * dt);
+                  if (dt >= tToCenter) keys->axis = 0.f;
+                  dt = fmaxf(0.f, dt - tToCenter);
+              }
+              if (direction != 0 && dt > 0) {
+                  float rate = gain * 3.5f / (1.f + speed / 110.f);
+                  keys->axis = AKAdvance(keys->axis, direction, rate * dt);
+              }
+              if ((mask & (AK_LEFT | AK_RIGHT)) || keys->axis != 0.f) {
+                  float x = keys->axis;
+                  io->steer = x * (0.50f + 0.50f * fabsf(x));
+              }
+              if (mask & AK_BRAKE) {
+                  io->brake = 1.f;
+                  io->throttle = 0.f;
+              } else if (mask & AK_GAS) {
+                  io->throttle = 1.f;
+              }
+              if (mask & AK_HANDBRAKE) io->handbrake = 1;
+              if ((pressed & AK_UP) && !(mask & AK_DOWN) && !io->gear_down) io->gear_up = 1;
+              if ((pressed & AK_DOWN) && !(mask & AK_UP) && !io->gear_up) io->gear_down = 1;
+              if (pressed & AK_CAMERA) io->camera_request = 1;
+              return false;
+          }
+
+          #ifdef __OBJC__
+          /* GameController reports physical keys, independent of the text field or locale.
+           * Poll only the driving keys. Neither key logs nor global keyboard hooks are used. */
+          static inline unsigned AKReadKeys(GCKeyboardInput *input) {
+              unsigned mask = 0;
+              #define AKHeld(key) [[input buttonForKeyCode:(key)] isPressed]
+              if (AKHeld(GCKeyCodeKeyA) || AKHeld(GCKeyCodeLeftArrow))  mask |= AK_LEFT;
+              if (AKHeld(GCKeyCodeKeyD) || AKHeld(GCKeyCodeRightArrow)) mask |= AK_RIGHT;
+              if (AKHeld(GCKeyCodeKeyW) || AKHeld(GCKeyCodeUpArrow))    mask |= AK_GAS;
+              if (AKHeld(GCKeyCodeKeyS) || AKHeld(GCKeyCodeDownArrow))  mask |= AK_BRAKE;
+              if (AKHeld(GCKeyCodeSpacebar)) mask |= AK_HANDBRAKE;
+              if (AKHeld(GCKeyCodeKeyQ)) mask |= AK_DOWN;
+              if (AKHeld(GCKeyCodeKeyE)) mask |= AK_UP;
+              if (AKHeld(GCKeyCodeKeyC)) mask |= AK_CAMERA;
+              if (AKHeld(GCKeyCodeEscape) || AKHeld(GCKeyCodeKeyM)) mask |= AK_MENU;
+              #undef AKHeld
+              return mask;
+          }
+          #endif
+          #endif
+          AC_KEYS_HEADER
+          cat > tests/test_keys.c <<'AC_KEYS_TESTS'
+          /* SPDX-License-Identifier: GPL-3.0-or-later */
+          #include <assert.h>
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <math.h>
+          #ifdef AK_USE_PORT_HEADER
+          #include "ios_bridge.h"
+          #else
+          /* Match ios/ios_bridge.h for a standalone host test. */
+          typedef struct {
+              float steer, throttle, brake;
+              uint8_t handbrake;
+              int8_t camera_request;
+              uint8_t gear_up, gear_down;
+          } ACIosInputState;
+          #endif
+          #include "ACDriveKeys.h"
+
+          static ACIosInputState frame(AKState *k, unsigned bits, int hz, float speed) {
+              ACIosInputState v = {0};
+              bool menu = AKMerge(k, &v, bits, true, 1.0 / hz, speed, 1.f);
+              assert(!menu);
+              assert(isfinite(v.steer) && v.steer >= -1 && v.steer <= 1);
+              return v;
+          }
+          static float after(int hz, int n, float speed) {
+              AKState k = {0};
+              frame(&k, 0, hz, speed);
+              ACIosInputState x = {0};
+              for (int i=0; i<n; i++) x = frame(&k, AK_RIGHT, hz, speed);
+              return x.steer;
+          }
+          int main(void) {
+              AKState k = {0};
+              ACIosInputState v;
+              frame(&k, 0, 60, 0);
+              v=frame(&k, AK_LEFT|AK_GAS|AK_UP|AK_HANDBRAKE, 60, 70);
+              assert(v.steer < 0 && v.steer > -1 && v.throttle == 1 && v.gear_up && v.handbrake);
+              for (int i=0; i<120; i++) {
+                  v=frame(&k, AK_LEFT|AK_GAS|AK_UP, 60, 70);
+                  assert(!v.gear_up && v.throttle == 1 && !v.handbrake);
+              }
+              assert(v.steer == -1);
+              for (int i=0; i<9; i++) v=frame(&k, AK_RIGHT, 60, 70);
+              assert(v.steer > 0 && !v.throttle);
+              for (int i=0; i<60; i++) v=frame(&k, AK_RIGHT, 60, 70);
+              assert(v.steer==1);
+              for (int i=0; i<10; i++) v=frame(&k, AK_LEFT|AK_RIGHT, 60, 0);
+              assert(v.steer == 0);
+              v=frame(&k, AK_GAS|AK_BRAKE|AK_DOWN|AK_CAMERA,60,0);
+              assert(v.brake==1 && !v.throttle && v.gear_down && v.camera_request);
+              v=frame(&k, AK_GAS|AK_DOWN|AK_CAMERA,60,0);
+              assert(v.throttle==1 && !v.brake && !v.gear_down && !v.camera_request);
+              frame(&k,0,60,0);
+              v=frame(&k,AK_DOWN|AK_UP,60,0);
+              assert(!v.gear_up && !v.gear_down);
+              frame(&k,0,60,0);
+              v=frame(&k,AK_UP|AK_CAMERA,60,0);
+              assert(v.gear_up && v.camera_request);
+              assert(fabsf(after(30,6,110)-after(60,12,110)) < 1e-5f);
+              assert(fabsf(after(45,9,110)-after(120,24,110)) < 1e-5f);
+              assert(after(60,8,220) < after(60,8,25));
+              assert(after(60,100,300)==1.f);
+              v=(ACIosInputState){.steer=.75f,.brake=.25f,.gear_down=1,.handbrake=1};
+              AKMerge(&k,&v,0,true,1./60,70,1);
+              assert(v.steer==.75f && v.brake==.25f && v.gear_down && v.handbrake);
+              AKMerge(&k,&v,AK_GAS|AK_UP,true,1./60,70,1);
+              assert(v.throttle==1 && v.steer==.75f && !v.gear_up && v.gear_down);
+              frame(&k, AK_LEFT|AK_GAS, 60, 90);
+              v=(ACIosInputState){.steer=.6f};
+              AKMerge(&k,&v,AK_GAS,false,.05,90,1);
+              assert(!k.active && k.axis==0 && v.steer==.6f && !v.throttle);
+              v=frame(&k, AK_GAS|AK_CAMERA,60,90);
+              assert(!v.throttle && !v.camera_request);
+              v=frame(&k, AK_GAS|AK_CAMERA|AK_RIGHT,60,90);
+              assert(!v.throttle && !v.camera_request && v.steer>0);
+              frame(&k,0,60,90);
+              v=frame(&k, AK_GAS|AK_CAMERA,60,90);
+              assert(v.throttle && v.camera_request);
+              assert(AKMerge(&k,&v,AK_MENU|AK_GAS,true,.016,90,1));
+              assert(!v.throttle && !v.steer && !v.camera_request && !k.active);
+              frame(&k,AK_MENU,60,90);
+              frame(&k,0,60,90);
+              for (unsigned i=0;i<100000;i++) {
+                  unsigned bits = (i * 2654435761u) >> 24;
+                  v=frame(&k, bits, 24+(i%115), (float)(i%420));
+                  if (bits & AK_BRAKE) assert(!v.throttle);
+                  assert(!(v.gear_up && v.gear_down));
+              }
+              puts("PASS: drive controls, edge triggers, steering, fps, input mixing, disconnect, menu, 100000 frames");
+              return 0;
+          }
+          AC_KEYS_TESTS
+          cat > apply_keys.py <<'AC_KEYS_PATCH'
+          #!/usr/bin/env python3
+          """Apply AC Keys to a clean, pinned checkout. Run inside a disposable source tree."""
+          from pathlib import Path
+          import sys
+          import plistlib
+
+          BASE = Path(__file__).resolve().parent
+          ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+          APP = ROOT / 'ios'
+          SOURCE = APP / 'GameViewController.m'
+          BUNDLE = 'com.aciosprototype.ac-ios-port'
+          SEPARATE = BUNDLE + '.keyboard'
+
+          def replace_one(text, old, new):
+              if text.count(old) != 1:
+                  raise SystemExit('Unexpected source or already patched. Check ' + repr(old[:90]))
+              return text.replace(old, new, 1)
+
+          def patch_game(src):
+              def after(anchor, body):
+                  nonlocal src
+                  src = replace_one(src, anchor, anchor + '\n' + body)
+              after('#import <GameController/GameController.h>', '#import "ACDriveKeys.h"')
+              after('@property (nonatomic, assign) unsigned long long metalFeatures;', '''
+          @property (nonatomic, assign) AKState acDriveKeys;
+          @property (nonatomic, assign) float acKeyboardKph;
+          @property (nonatomic, strong) UILabel *acKeyboardHelp;
+          - (void)akUpdateStatus;
+          - (void)akHardwareChanged:(NSNotification *)note;'''.strip())
+              after('    [nc addObserver:self selector:@selector(gamepadChanged:) name:GCControllerDidDisconnectNotification object:nil];', '''
+              [nc addObserver:self selector:@selector(akHardwareChanged:) name:GCKeyboardDidConnectNotification object:nil];
+              [nc addObserver:self selector:@selector(akHardwareChanged:) name:GCKeyboardDidDisconnectNotification object:nil];'''.rstrip())
+              after('    [self.settingsView addSubview:self.settingsScroll];','''
+              self.acKeyboardHelp = [[UILabel alloc] initWithFrame:CGRectZero];
+              self.acKeyboardHelp.numberOfLines = 0;
+              self.acKeyboardHelp.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+              self.acKeyboardHelp.textColor = [UIColor colorWithWhite:0.94 alpha:1];
+              self.acKeyboardHelp.accessibilityLabel = @"Hardware keyboard controls";
+              [self.settingsScroll addSubview:self.acKeyboardHelp];
+              [self akUpdateStatus];'''.rstrip())
+              after('        } else if ([label.text isEqualToString:@"CONTROLS"]) {','''
+                      CGFloat akH = ceil([self.acKeyboardHelp sizeThatFits:CGSizeMake(MAX(1, sw), CGFLOAT_MAX)].height);
+                      self.acKeyboardHelp.frame = CGRectMake(sx, y, sw, akH);
+                      y += akH + 12;'''.rstrip())
+              after('- (void)applySettingsToUI {', '    [self akUpdateStatus];')
+              after('- (void)resetTransientInput {','    _acDriveKeys = (AKState){0};\n    _acKeyboardKph = 0.f;')
+              after('#pragma mark - Input lifetime', r'''
+          - (void)akUpdateStatus {
+              NSString *connection = GCKeyboard.coalescedKeyboard.keyboardInput ? @"Connected" : @"Disconnected";
+              self.acKeyboardHelp.text = [NSString stringWithFormat:
+                  @"Keyboard  •  %@\n"
+                   "W / S   Accelerate / brake      A / D   Steer      Arrow keys also work\n"
+                   "Space   Handbrake      Q / E   Shift down / up in manual\n"
+                   "C   Camera      M or Esc   Menu      First slider   Steering sensitivity", connection];
+              self.acKeyboardHelp.accessibilityValue = self.acKeyboardHelp.text;
+              [self.view setNeedsLayout];
+          }
+
+          - (void)akHardwareChanged:(NSNotification *)note {
+              if (![NSThread isMainThread]) {
+                  dispatch_async(dispatch_get_main_queue(), ^{ [self akHardwareChanged:note]; });
+                  return;
+              }
+              _acDriveKeys = (AKState){0};
+              [self akUpdateStatus];
+          }
+          '''.rstrip())
+              # The original hideDrivingUI:NO loop also revealed an empty error panel.
+              # Keep genuine validation failures in driveTapped and showValidationFailed: intact.
+              after('    [self hideDrivingUI:NO];','    self.validationPanel.hidden = YES; // This session already passed validation.')
+              after('    ACIosInputState input = [self pollInput];','''
+              BOOL akFocused = self.driving && self.view.window.isKeyWindow &&
+                  UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+              GCKeyboardInput *akDevice = akFocused ? GCKeyboard.coalescedKeyboard.keyboardInput : nil;
+              unsigned akKeys = akDevice ? AKReadKeys(akDevice) : 0;
+              if (AKMerge(&_acDriveKeys, &input, akKeys, akDevice != nil, delta,
+                          _acKeyboardKph, self.settings.steerSensitivity)) {
+                  // Send one neutral frame before the stock menu pauses input polling.
+                  ac_ios_set_input(input);
+                  ac_pal_bridge_set_controls(0, 0, 0, 0, 0, 0, 0);
+                  [self menuButtonTapped];
+                  return;
+              }'''.rstrip())
+              after('    ac_pal_bridge_snapshot(s);','    _acKeyboardKph = s[0];')
+              return src
+
+          def main():
+              if (APP/'ACDriveKeys.h').exists():
+                  raise SystemExit('Apply once to a clean checkout.')
+              changed = {SOURCE: patch_game(SOURCE.read_text(encoding='utf-8'))}
+              project = APP/'project.yml'
+              changed[project] = replace_one(project.read_text(), 'PRODUCT_BUNDLE_IDENTIFIER: '+ BUNDLE,
+                                             'PRODUCT_BUNDLE_IDENTIFIER: '+ SEPARATE)
+              # Align the project, export profile template and both upstream checks with the new ID.
+              for filename in ('ios/exportOptions.plist','scripts/verify_ios_project.py','scripts/audit_unsigned_ipa.py'):
+                  p = ROOT/filename
+                  old = p.read_text(encoding='utf-8')
+                  if BUNDLE not in old:
+                      raise SystemExit('Cannot identify the original bundle ID in ' + str(p))
+                  changed[p] = old.replace(BUNDLE, SEPARATE)
+              plist = APP/'Info.plist'
+              info = plistlib.loads(plist.read_bytes())
+              info['CFBundleDisplayName'] = 'AC Keys'
+              changed[plist] = plistlib.dumps(info,sort_keys=False).decode('utf-8')
+              changed[APP/'ACDriveKeys.h'] = (BASE/'ACDriveKeys.h').read_text(encoding='utf-8')
+              for p,value in changed.items():
+                  p.write_text(value,encoding='utf-8')
+              print('AC Keys applied successfully. Separate application ID:', SEPARATE)
+
+          if __name__=='__main__':
+              main()
+          AC_KEYS_PATCH
+          cat > build.command <<'AC_KEYS_BUILD'
+          #!/bin/bash
+          # AC Keys / local build with the same checks as the iPad-friendly workflow.
+          set -euo pipefail
+          ROOT="$(cd "$(dirname "$0")" && pwd)"
+          PIN="36f2fb5231ef99953f8333d7f127bbb90ad07328"
+          # These steps run in a new temporary folder, never in the user's checkout.
+          BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ac-keys.XXXXXXXX")"
+          echo "Build workspace: $BUILD"
+          echo 'Requires Xcode with the iPhoneOS SDK, XcodeGen and Rust via rustup.'
+          echo 'No signing keys, car or track files are needed.'
+          for tool in git clang xcodebuild xcrun xcodegen python3 rustup zip; do
+              command -v "$tool" >/dev/null || { echo "Missing $tool. See README.md"; exit 1; }
+          done
+          xcodebuild -version
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          cd "$BUILD"
+          git init -q .
+          git fetch --quiet --depth 1 https://github.com/veipkoderkrutoi/native-Asseto-Corsa-ipa.git "$PIN"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$PIN"
+          python3 "$ROOT/apply_keys.py" .
+          # Run the same portable logic against the real upstream C ABI.
+          clang -std=c11 -Wall -Wextra -Werror -O2 -Iios -DAK_USE_PORT_HEADER "$ROOT/tests/test_keys.c" -o "$BUILD/keys-test"
+          "$BUILD/keys-test"
+          # Compile our input code against Apple's real headers before the costly Rust build.
+          cat > "$BUILD/check-keys.m" <<'OBJC'
+          #import <UIKit/UIKit.h>
+          #import <GameController/GameController.h>
+          #import "ios_bridge.h"
+          #import "ACDriveKeys.h"
+          void keysCheck(void) {
+              AKState keys = {0};
+              ACIosInputState controls = {0};
+              GCKeyboardInput *profile = GCKeyboard.coalescedKeyboard.keyboardInput;
+              AKMerge(&keys, &controls, AKReadKeys(profile), profile != nil, 0.016, 0.0f, 1.0f);
+          }
+          OBJC
+          xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+              -Iios -fobjc-arc -fmodules -fblocks "$BUILD/check-keys.m"
+          export CARGO_BUILD_JOBS=2
+          rustup target add aarch64-apple-ios --toolchain stable
+          (cd rust && cargo +stable build --release --target aarch64-apple-ios -p ac-ios-runtime)
+          python3 scripts/verify_ios_project.py
+          python3 scripts/audit_ios_link_inputs.py
+          python3 scripts/inspect_ios_archive.py rust/target/aarch64-apple-ios/release/libac_ios_runtime.a
+          xcodegen generate --spec ios/project.yml --project ios
+          xcodebuild -project ios/ac-ios-port.xcodeproj -scheme ac-ios-port -configuration Release \
+              -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$BUILD/DerivedData" \
+              -jobs 2 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              PROVISIONING_PROFILE_SPECIFIER="" build
+          APP="$BUILD/DerivedData/Build/Products/Release-iphoneos/ac-ios-port.app"
+          test -x "$APP/ac-ios-port"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$BUILD/AC-Keys-unsigned.ipa" Payload
+          python3 scripts/audit_unsigned_ipa.py "$BUILD/AC-Keys-unsigned.ipa"
+          python3 - <<'CHECK'
+          import zipfile, plistlib
+          with zipfile.ZipFile('AC-Keys-unsigned.ipa') as ipa:
+              assert ipa.testzip() is None
+              app = "Payload/ac-ios-port.app/"
+              p = plistlib.loads(ipa.read(app + "Info.plist"))
+              assert p["CFBundleIdentifier"] == "com.aciosprototype.ac-ios-port.keyboard"
+              assert p["CFBundleDisplayName"] == "AC Keys"
+              binary = ipa.read(app + p["CFBundleExecutable"])
+              assert b"akHardwareChanged:" in binary
+              print("Verified the keyboard extension and separate bundle ID.")
+          CHECK
+          cp "$BUILD/AC-Keys-unsigned.ipa" "$ROOT/AC-Keys-unsigned.ipa"
+          echo "Unsigned iPad app built at $ROOT/AC-Keys-unsigned.ipa"
+          AC_KEYS_BUILD
+      - name: Test controls, build ARM64 iPad app and verify package
+        shell: bash
+        run: bash build.command
+      - name: Save the unsigned app
+        uses: actions/upload-artifact@v7
+        with:
+          path: AC-Keys-unsigned.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
