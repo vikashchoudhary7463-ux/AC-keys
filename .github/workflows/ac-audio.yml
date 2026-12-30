@@ -1,0 +1,2659 @@
+# AC Audio for AC Visuals. Save as .github/workflows/ac-audio.yml
+# Build on demand. Includes the existing visuals, camera and keyboard changes.
+name: Build AC Audio
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    steps:
+      - name: Prepare build tools
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+      - name: Prepare the iOS build and regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tests
+          cat > build.command <<'AC_VISUALS_EOF'
+          #!/bin/bash
+          # AC Audio / local build with the same checks as the iPad-friendly workflow.
+          set -euo pipefail
+          ROOT="$(cd "$(dirname "$0")" && pwd)"
+          PIN="36f2fb5231ef99953f8333d7f127bbb90ad07328"
+          # These steps run in a new temporary folder, never in the user's checkout.
+          BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ac-visuals.XXXXXXXX")"
+          echo "Build workspace: $BUILD"
+          echo 'Requires Xcode with the iPhoneOS SDK, XcodeGen and Rust via rustup.'
+          echo 'No signing keys, car or track files are needed.'
+          for tool in git clang xcodebuild xcrun xcodegen python3 rustup zip; do
+              command -v "$tool" >/dev/null || { echo "Missing $tool. See README.md"; exit 1; }
+          done
+          xcodebuild -version
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          cd "$BUILD"
+          git init -q .
+          git fetch --quiet --depth 1 https://github.com/veipkoderkrutoi/native-Asseto-Corsa-ipa.git "$PIN"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$PIN"
+          git apply --check "$ROOT/visuals.patch"
+          git apply --whitespace=nowarn "$ROOT/visuals.patch"
+          git apply --check "$ROOT/audio.patch"
+          git apply --whitespace=nowarn "$ROOT/audio.patch"
+          # Run the same portable logic against the real upstream C ABI.
+          clang -std=c11 -Wall -Wextra -Werror -O2 -Iios -DAK_USE_PORT_HEADER "$ROOT/tests/test_keys.c" -o "$BUILD/keys-test"
+          "$BUILD/keys-test"
+          clang -std=c11 -Wall -Wextra -Werror -O2 -Iios "$ROOT/tests/test_audio.c" -lm -o "$BUILD/sound-test"
+          "$BUILD/sound-test"
+          # Test the actual texture decoder and adaptive budget on the build host.
+          python3 "$ROOT/test_visuals.py"
+          rustc +stable --edition=2021 --test visual_tests.rs -o "$BUILD/visual-tests"
+          "$BUILD/visual-tests"
+          rustc +stable --edition=2021 --test third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile.rs -o "$BUILD/budget-test"
+          "$BUILD/budget-test"
+          clang -std=c11 -O2 core/ac_pal_bridge.c core/ac_pal_bridge_test.c -o "$BUILD/controls-test"
+          "$BUILD/controls-test"
+          # Catch UIKit, Objective-C and bridge errors before compiling the engine.
+          xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios16.0 -isysroot "$IOS_SDK" \
+              -Iios -Icore -fobjc-arc -fmodules -fblocks ios/GameViewController.m ios/ACSettings.m ios/ios_bridge.m
+          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+          export CARGO_BUILD_JOBS=2
+          rustup target add aarch64-apple-ios --toolchain stable
+          (cd rust && cargo +stable build --locked --release --target aarch64-apple-ios -p ac-ios-runtime)
+          python3 scripts/verify_ios_project.py
+          python3 scripts/audit_ios_link_inputs.py
+          python3 scripts/inspect_ios_archive.py rust/target/aarch64-apple-ios/release/libac_ios_runtime.a
+          xcodegen generate --spec ios/project.yml --project ios
+          xcodebuild -project ios/ac-ios-port.xcodeproj -scheme ac-ios-port -configuration Release \
+              -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$BUILD/DerivedData" \
+              -jobs 2 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              PROVISIONING_PROFILE_SPECIFIER="" build
+          APP="$BUILD/DerivedData/Build/Products/Release-iphoneos/ac-ios-port.app"
+          test -x "$APP/ac-ios-port"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$BUILD/AC-Audio-unsigned.ipa" Payload
+          python3 scripts/audit_unsigned_ipa.py "$BUILD/AC-Audio-unsigned.ipa"
+          python3 - <<'CHECK'
+          import zipfile, plistlib
+          with zipfile.ZipFile('AC-Audio-unsigned.ipa') as ipa:
+              assert ipa.testzip() is None
+              app = "Payload/ac-ios-port.app/"
+              p = plistlib.loads(ipa.read(app + "Info.plist"))
+              assert p["CFBundleIdentifier"] == "com.aciosprototype.ac-ios-port.visuals2"
+              assert p["CFBundleDisplayName"] == "AC Visuals"
+              binary = ipa.read(app + p["CFBundleExecutable"])
+              assert b"akHardwareChanged:" in binary
+              assert b"applyForDrive" in binary
+              assert b"motorChanged:" in binary
+              assert p["CFBundleVersion"] == "2"
+              print("Verified audio controls, camera settings, keyboard extension and AC Visuals app ID.")
+          CHECK
+          cp "$BUILD/AC-Audio-unsigned.ipa" "$ROOT/AC-Audio-unsigned.ipa"
+          echo "Unsigned iPad app built at $ROOT/AC-Audio-unsigned.ipa"
+          AC_VISUALS_EOF
+          cat > tests/test_keys.c <<'AC_VISUALS_EOF'
+          /* SPDX-License-Identifier: GPL-3.0-or-later */
+          #include <assert.h>
+          #include <stdio.h>
+          #include <stdint.h>
+          #include <math.h>
+          #ifdef AK_USE_PORT_HEADER
+          #include "ios_bridge.h"
+          #else
+          /* Match ios/ios_bridge.h for a standalone host test. */
+          typedef struct {
+              float steer, throttle, brake;
+              uint8_t handbrake;
+              int8_t camera_request;
+              uint8_t gear_up, gear_down;
+          } ACIosInputState;
+          #endif
+          #include "ACDriveKeys.h"
+
+          static ACIosInputState frame(AKState *k, unsigned bits, int hz, float speed) {
+              ACIosInputState v = {0};
+              bool menu = AKMerge(k, &v, bits, true, 1.0 / hz, speed, 1.f);
+              assert(!menu);
+              assert(isfinite(v.steer) && v.steer >= -1 && v.steer <= 1);
+              return v;
+          }
+          static float after(int hz, int n, float speed) {
+              AKState k = {0};
+              frame(&k, 0, hz, speed);
+              ACIosInputState x = {0};
+              for (int i=0; i<n; i++) x = frame(&k, AK_RIGHT, hz, speed);
+              return x.steer;
+          }
+          int main(void) {
+              AKState k = {0};
+              ACIosInputState v;
+              frame(&k, 0, 60, 0);
+              v=frame(&k, AK_LEFT|AK_GAS|AK_UP|AK_HANDBRAKE, 60, 70);
+              assert(v.steer < 0 && v.steer > -1 && v.throttle == 1 && v.gear_up && v.handbrake);
+              for (int i=0; i<120; i++) {
+                  v=frame(&k, AK_LEFT|AK_GAS|AK_UP, 60, 70);
+                  assert(!v.gear_up && v.throttle == 1 && !v.handbrake);
+              }
+              assert(v.steer == -1);
+              for (int i=0; i<9; i++) v=frame(&k, AK_RIGHT, 60, 70);
+              assert(v.steer > 0 && !v.throttle);
+              for (int i=0; i<60; i++) v=frame(&k, AK_RIGHT, 60, 70);
+              assert(v.steer==1);
+              for (int i=0; i<10; i++) v=frame(&k, AK_LEFT|AK_RIGHT, 60, 0);
+              assert(v.steer == 0);
+              v=frame(&k, AK_GAS|AK_BRAKE|AK_DOWN|AK_CAMERA,60,0);
+              assert(v.brake==1 && !v.throttle && v.gear_down && v.camera_request);
+              v=frame(&k, AK_GAS|AK_DOWN|AK_CAMERA,60,0);
+              assert(v.throttle==1 && !v.brake && !v.gear_down && !v.camera_request);
+              frame(&k,0,60,0);
+              v=frame(&k,AK_DOWN|AK_UP,60,0);
+              assert(!v.gear_up && !v.gear_down);
+              frame(&k,0,60,0);
+              v=frame(&k,AK_UP|AK_CAMERA,60,0);
+              assert(v.gear_up && v.camera_request);
+              assert(fabsf(after(30,6,110)-after(60,12,110)) < 1e-5f);
+              assert(fabsf(after(45,9,110)-after(120,24,110)) < 1e-5f);
+              assert(after(60,8,220) < after(60,8,25));
+              assert(after(60,100,300)==1.f);
+              v=(ACIosInputState){.steer=.75f,.brake=.25f,.gear_down=1,.handbrake=1};
+              AKMerge(&k,&v,0,true,1./60,70,1);
+              assert(v.steer==.75f && v.brake==.25f && v.gear_down && v.handbrake);
+              AKMerge(&k,&v,AK_GAS|AK_UP,true,1./60,70,1);
+              assert(v.throttle==1 && v.steer==.75f && !v.gear_up && v.gear_down);
+              frame(&k, AK_LEFT|AK_GAS, 60, 90);
+              v=(ACIosInputState){.steer=.6f};
+              AKMerge(&k,&v,AK_GAS,false,.05,90,1);
+              assert(!k.active && k.axis==0 && v.steer==.6f && !v.throttle);
+              v=frame(&k, AK_GAS|AK_CAMERA,60,90);
+              assert(!v.throttle && !v.camera_request);
+              v=frame(&k, AK_GAS|AK_CAMERA|AK_RIGHT,60,90);
+              assert(!v.throttle && !v.camera_request && v.steer>0);
+              frame(&k,0,60,90);
+              v=frame(&k, AK_GAS|AK_CAMERA,60,90);
+              assert(v.throttle && v.camera_request);
+              assert(AKMerge(&k,&v,AK_MENU|AK_GAS,true,.016,90,1));
+              assert(!v.throttle && !v.steer && !v.camera_request && !k.active);
+              frame(&k,AK_MENU,60,90);
+              frame(&k,0,60,90);
+              for (unsigned i=0;i<100000;i++) {
+                  unsigned bits = (i * 2654435761u) >> 24;
+                  v=frame(&k, bits, 24+(i%115), (float)(i%420));
+                  if (bits & AK_BRAKE) assert(!v.throttle);
+                  assert(!(v.gear_up && v.gear_down));
+              }
+              puts("PASS: drive controls, edge triggers, steering, fps, input mixing, disconnect, menu, 100000 frames");
+              return 0;
+          }
+          AC_VISUALS_EOF
+          cat > test_visuals.py <<'AC_VISUALS_EOF'
+          """Generate host tests from the renderer code that will actually be built."""
+          from pathlib import Path
+          r=Path('third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src')
+          s=(r/'texture_fallback.rs').read_text()
+          def section(start,end):
+              i=s.index(start)
+              return s[i:s.index(end,i)]
+          code=section('fn downsample_rgba(', '/// R8G8B8A8 with a full mip chain')
+          code+=section('fn decode_bc(', '/// Upload a compressed level')
+          code+=section('#[cfg(test)]\nmod bc_decoder_tests','/// kgl on wgpu')
+          code+=r'''
+          #[test] fn transparency_and_rgb_selectors() {
+              let mut bc1=[0u8;8];
+              bc1[2]=255; bc1[3]=255; bc1[4]=3;
+              let px=decode_bc(1,4,4,&bc1).unwrap();
+              assert_eq!(px[3],0);
+              assert_eq!(px[7],255);
+              let mut b=[0u8;16];
+              b[0]=0x8f;
+              b[8]=31; b[11]=248;
+              b[12..].fill(0xaa);
+              let px=decode_bc(2,4,4,&b).unwrap();
+              assert_eq!(&px[..8], &[85,0,170,255,85,0,170,136]);
+              b[0]=255; b[1]=0; b[2]=6|(7<<3);
+              let px=decode_bc(3,4,4,&b).unwrap();
+              assert_eq!(&px[..8], &[85,0,170,73,85,0,170,36]);
+          }
+          #[test] fn bc4_and_bc5_channels() {
+              let mut b=[0u8;16];
+              b[0]=10; b[1]=110; b[2]=2|(5<<3); b[8]=183;
+              let px=decode_bc(4,4,4,&b[..8]).unwrap();
+              assert_eq!(&px[..8], &[30,0,0,255,90,0,0,255]);
+              let px=decode_bc(5,4,4,&b).unwrap();
+              assert_eq!(&px[..4], &[30,183,0,255]);
+          }
+          #[test] fn mip_selection() {
+              let mut b=[0u8;48];
+              b[32..40].fill(11);
+              b[40..].fill(12);
+              let (w,h,s)=source_mip(&b,8,8,3,8,4,4).unwrap();
+              assert_eq!((w,h,s[0]),(4,4,11));
+              assert_eq!(source_mip(&b,8,8,3,8,2,2).unwrap().2[0],12);
+              assert_eq!(source_mip(&b[..35],8,8,3,8,2,2).unwrap().0,8);
+              assert!(source_mip(&b[..30],8,8,3,8,2,2).is_err());
+          }
+          #[test] fn stripes_match_full_box_for_partial_blocks() {
+              for kind in 1..=5 {
+                  for (w,h,tw,th) in [(17,11,5,3),(9,9,1,1),(8,16,4,8),(1,11,1,3),(13,4,5,4),(3,3,2,1)] {
+                      let data:Vec<u8>=(0..1024).map(|i| (i*73+11) as u8).collect();
+                      let full=decode_bc(kind,w,h,&data).unwrap();
+                      assert_eq!(decode_sized(kind,w,h,&data,tw,th).unwrap(),downsample_rgba(&full,w,h,tw,th));
+                  }
+              }
+          }
+          #[test] fn includes_last_row_and_column() {
+              let mut image=[0u8;16];
+              image[12..].fill(200);
+              assert_eq!(downsample_rgba(&image,2,2,1,1),vec![50u8;4]);
+              assert!(decode_sized(3,16,16,&[0;3],8,8).is_err());
+          }
+          '''
+          Path('visual_tests.rs').write_text(code)
+          AC_VISUALS_EOF
+
+      - name: Write graphics and controls patch 1 of 5
+        shell: bash
+        run: |
+          cat > visuals.patch <<'AC_VISUALS_EOF'
+          diff --git a/ios/ACDriveKeys.h b/ios/ACDriveKeys.h
+          new file mode 100644
+          index 0000000..3b59ca1
+          --- /dev/null
+          +++ b/ios/ACDriveKeys.h
+          @@ -0,0 +1,105 @@
+          +/* AC Visuals / 2026. Original keyboard input extension. SPDX-License-Identifier: GPL-3.0-or-later */
+          +#ifndef AC_DRIVE_KEYS_H
+          +#define AC_DRIVE_KEYS_H
+          +#include <math.h>
+          +#include <stdbool.h>
+          +#include <stdint.h>
+          +#ifdef __OBJC__
+          +#import <GameController/GameController.h>
+          +#import "ios_bridge.h"
+          +#endif
+          +
+          +enum {
+          +    AK_LEFT = 1u << 0, AK_RIGHT = 1u << 1, AK_GAS = 1u << 2,
+          +    AK_BRAKE = 1u << 3, AK_HANDBRAKE = 1u << 4, AK_UP = 1u << 5,
+          +    AK_DOWN = 1u << 6, AK_CAMERA = 1u << 7, AK_MENU = 1u << 8
+          +};
+          +typedef struct {
+          +    float axis;
+          +    unsigned previous, blocked;
+          +    bool active;
+          +} AKState;
+          +
+          +static inline float AKAdvance(float current, float target, float step) {
+          +    if (target > current) return fminf(target, current + step);
+          +    return fmaxf(target, current - step);
+          +}
+          +
+          +/* Called once per display frame after the stock touch/controller poll.
+          + * Each continuous control only takes ownership while used. The one-shot
+          + * fields are pulses. The caller supplies the normal, fresh input per frame.
+          + */
+          +static inline bool AKMerge(AKState *keys, ACIosInputState *io, unsigned mask,
+          +                           bool available, double elapsed, float kph, float sensitivity) {
+          +    if (!available) {
+          +        *keys = (AKState){0};
+          +        return false;
+          +    }
+          +    if (!keys->active) {
+          +        keys->active = true;
+          +        keys->blocked = mask;  /* Release keys carried over from a menu/app change. */
+          +    }
+          +    keys->blocked &= mask;
+          +    mask &= ~keys->blocked;
+          +    unsigned pressed = mask & ~keys->previous;
+          +    keys->previous = mask;
+          +
+          +    if (pressed & AK_MENU) {
+          +        *keys = (AKState){0};
+          +        *io = (ACIosInputState){0};
+          +        return true;
+          +    }
+          +
+          +    float dt = fminf(0.05f, fmaxf(0.f, (float)elapsed));
+          +    float speed = fminf(300.f, fabsf(kph));
+          +    float gain = fminf(2.f, fmaxf(0.5f, sensitivity));
+          +    float direction = (float)(!!(mask & AK_RIGHT) - !!(mask & AK_LEFT));
+          +    /* High-speed taps are gentler. Full lock stays available at all speeds.
+          +     * Use the remainder of the frame after counter-steering through zero. */
+          +    if (direction == 0 || direction * keys->axis < 0.f) {
+          +        float tToCenter = fabsf(keys->axis) / 7.5f;
+          +        keys->axis = AKAdvance(keys->axis, 0.f, 7.5f * dt);
+          +        if (dt >= tToCenter) keys->axis = 0.f;
+          +        dt = fmaxf(0.f, dt - tToCenter);
+          +    }
+          +    if (direction != 0 && dt > 0) {
+          +        float rate = gain * 3.5f / (1.f + speed / 110.f);
+          +        keys->axis = AKAdvance(keys->axis, direction, rate * dt);
+          +    }
+          +    if ((mask & (AK_LEFT | AK_RIGHT)) || keys->axis != 0.f) {
+          +        float x = keys->axis;
+          +        io->steer = x * (0.50f + 0.50f * fabsf(x));
+          +    }
+          +    if (mask & AK_BRAKE) {
+          +        io->brake = 1.f;
+          +        io->throttle = 0.f;
+          +    } else if (mask & AK_GAS) {
+          +        io->throttle = 1.f;
+          +    }
+          +    if (mask & AK_HANDBRAKE) io->handbrake = 1;
+          +    if ((pressed & AK_UP) && !(mask & AK_DOWN) && !io->gear_down) io->gear_up = 1;
+          +    if ((pressed & AK_DOWN) && !(mask & AK_UP) && !io->gear_up) io->gear_down = 1;
+          +    if (pressed & AK_CAMERA) io->camera_request = 1;
+          +    return false;
+          +}
+          +
+          +#ifdef __OBJC__
+          +/* GameController reports physical keys, independent of the text field or locale.
+          + * Poll only the driving keys. Neither key logs nor global keyboard hooks are used. */
+          +static inline unsigned AKReadKeys(GCKeyboardInput *input) {
+          +    unsigned mask = 0;
+          +    #define AKHeld(key) [[input buttonForKeyCode:(key)] isPressed]
+          +    if (AKHeld(GCKeyCodeKeyA) || AKHeld(GCKeyCodeLeftArrow))  mask |= AK_LEFT;
+          +    if (AKHeld(GCKeyCodeKeyD) || AKHeld(GCKeyCodeRightArrow)) mask |= AK_RIGHT;
+          +    if (AKHeld(GCKeyCodeKeyW) || AKHeld(GCKeyCodeUpArrow))    mask |= AK_GAS;
+          +    if (AKHeld(GCKeyCodeKeyS) || AKHeld(GCKeyCodeDownArrow))  mask |= AK_BRAKE;
+          +    if (AKHeld(GCKeyCodeSpacebar)) mask |= AK_HANDBRAKE;
+          +    if (AKHeld(GCKeyCodeKeyQ)) mask |= AK_DOWN;
+          +    if (AKHeld(GCKeyCodeKeyE)) mask |= AK_UP;
+          +    if (AKHeld(GCKeyCodeKeyC)) mask |= AK_CAMERA;
+          +    if (AKHeld(GCKeyCodeEscape) || AKHeld(GCKeyCodeKeyM)) mask |= AK_MENU;
+          +    #undef AKHeld
+          +    return mask;
+          +}
+          +#endif
+          +#endif
+          diff --git a/ios/ACSettings.m b/ios/ACSettings.m
+          index 341e921..ea89433 100644
+          --- a/ios/ACSettings.m
+          +++ b/ios/ACSettings.m
+          @@ -32,5 +32,5 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi
+               NSDictionary *p = [self.defaults dictionaryForKey:kACPrefsKey] ?: @{};
+               NSNumber *n = nil;
+          -    _fpsCapIndex       = (n = p[@"fpsCapIndex"]) ? clampf(n.integerValue, 0, 4) : 4;
+          +    _fpsCapIndex       = (n = p[@"fpsCapIndex"]) ? clampf(n.integerValue, 0, 4) : 1;
+               _masterVolume      = (n = p[@"masterVolume"]) ? clampf(n.floatValue, 0, 1) : 0.8f;
+               _engineVolume      = (n = p[@"engineVolume"]) ? clampf(n.floatValue, 0, 1) : 0.9f;
+          diff --git a/ios/ACVisuals.h b/ios/ACVisuals.h
+          new file mode 100644
+          index 0000000..1daf035
+          --- /dev/null
+          +++ b/ios/ACVisuals.h
+          @@ -0,0 +1,161 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Included in GameViewController.m only.
+          +#pragma once
+          +#import <UIKit/UIKit.h>
+          +#import <math.h>
+          +extern void ac_visual_config(int quality, int look, int sun, int reflections,
+          +                             int initial, const float *rows, int count);
+          +static const float AVDefaults[6][5] = {
+          +    {60,3,1.4,2,3},{60,3.9,1.9,-1,3},
+          +    {54,0,0,0,0},{54,0,0,0,0},{60,0,0,0,0},{60,0,0,0,0}
+          +};
+          +static NSString *const AVPref = @"ACVisuals.v2";
+          +static const CGFloat AVPanelHeight = 688;
+          +
+          +@interface ACVisualPanel : UIView {
+          +    float _views[6][5];
+          +    UISegmentedControl *_choices[5];
+          +    UILabel *_titles[5];
+          +    UISlider *_sliders[5];
+          +    UILabel *_fields[5];
+          +    UILabel *_numbers[5];
+          +    UILabel *_hint;
+          +    UIButton *_reset;
+          +}
+          +- (void)applyForDrive;
+          +@end
+          +
+          +@implementation ACVisualPanel
+          +- (UILabel *)label:(NSString *)text size:(CGFloat)size {
+          +    UILabel *l = [UILabel new];
+          +    l.text = text;
+          +    l.font = [UIFont systemFontOfSize:size weight:UIFontWeightSemibold];
+          +    l.textColor = [UIColor colorWithWhite:0.86 alpha:1];
+          +    l.adjustsFontSizeToFitWidth = YES;
+          +    l.minimumScaleFactor = 0.7;
+          +    [self addSubview:l];
+          +    return l;
+          +}
+          +- (NSInteger)index {
+          +    return MAX(0,MIN(5,_choices[4].selectedSegmentIndex));
+          +}
+          +- (void)refresh {
+          +    NSArray *hints = @[@"Auto uses Long track for Nordschleife and Balanced elsewhere.",
+          +                       @"Smaller textures and shadows. Mirrors off. Best for large tracks.",
+          +                       @"8× filtering, 2048 shadows and 256 mirrors. Try this first.",
+          +                       @"16× filtering, larger textures and live reflections. Use on smaller tracks."];
+          +    _hint.text = hints[MAX(0,MIN(3,_choices[0].selectedSegmentIndex))];
+          +    NSInteger cam = [self index];
+          +    BOOL chase = cam < 2;
+          +    NSArray *labels = chase ? @[@"Field of view",@"Distance",@"Height",@"Pitch",@"Follow speed"]
+          +                            : @[@"Field of view",@"Forward",@"Height offset",@"Pitch",@"Right offset"];
+          +    const float low[2][5] = {{35,1.8,0.6,-15,1},{30,-0.6,-0.4,-15,-0.5}};
+          +    const float high[2][5] = {{90,7,3.5,15,12},{90,0.6,0.5,15,0.5}};
+          +    for (int j=0; j<5; j++) {
+          +        UISlider *s = _sliders[j];
+          +        _fields[j].text = labels[j];
+          +        s.accessibilityLabel = labels[j];
+          +        s.minimumValue = low[!chase][j];
+          +        s.maximumValue = high[!chase][j];
+          +        s.value = _views[cam][j];
+          +        _views[cam][j] = s.value;
+          +        NSString *fmt = j == 0 ? @"%.0f°" : j == 3 ? @"%+.1f°" :
+          +                        (j == 4 && chase) ? @"%.1f" : @"%.2f m";
+          +        _numbers[j].text = [NSString stringWithFormat:fmt,(double)s.value];
+          +        s.accessibilityValue = _numbers[j].text;
+          +    }
+          +}
+          +- (void)saveValues {
+          +    NSMutableArray *v = [NSMutableArray arrayWithCapacity:35];
+          +    for (int i=0;i<5;i++) [v addObject:@(_choices[i].selectedSegmentIndex)];
+          +    for (int i=0;i<6;i++) for (int j=0;j<5;j++) [v addObject:@(_views[i][j])];
+          +    [NSUserDefaults.standardUserDefaults setObject:v forKey:AVPref];
+          +}
+          +- (void)changed:(UIControl *)sender {
+          +    for (int j=0;j<5;j++) if (sender == _sliders[j]) {
+          +        float factor = j == 0 ? 1 : (j == 3 || (j == 4 && self.index < 2)) ? 10 : 100;
+          +        _views[self.index][j] = roundf(_sliders[j].value*factor)/factor;
+          +    }
+          +    [self refresh];
+          +    [self saveValues];
+          +}
+          +- (void)resetView {
+          +    NSInteger cam = self.index;
+          +    for (int j=0; j<5; j++) _views[cam][j] = AVDefaults[cam][j];
+          +    [self refresh];
+          +    [self saveValues];
+          +}
+          +- (instancetype)initWithFrame:(CGRect)frame {
+          +    if (!(self = [super initWithFrame:frame])) return nil;
+          +    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+          +    self.tintColor = [UIColor colorWithRed:0.97 green:0.25 blue:0.21 alpha:1];
+          +    NSArray *titles = @[@"Texture & scene quality", @"Image finish", @"Sun angle",
+          +                        @"Car reflections", @"Camera   ·   Select a starting view to adjust it"];
+          +    NSArray<NSArray *> *items = @[@[@"Auto",@"Long track",@"Balanced",@"Detail"],
+          +                                  @[@"Off",@"Natural",@"Crisp"],
+          +                                  @[@"Track",@"Noon",@"Angled",@"Low sun"],
+          +                                  @[@"Preset",@"Static",@"Live"],
+          +                                  @[@"Chase",@"Far",@"Cockpit",@"Dash",@"Bonnet",@"Bumper"]];
+          +    NSArray<NSNumber *> *prefs = [NSUserDefaults.standardUserDefaults arrayForKey:AVPref];
+          +    if (prefs.count != 35) prefs = nil;
+          +    for (int i=0;i<6;i++) for (int j=0;j<5;j++) {
+          +        float v = prefs ? prefs[5+i*5+j].floatValue : AVDefaults[i][j];
+          +        _views[i][j] = isfinite(v) ? v : AVDefaults[i][j];
+          +    }
+          +    for (int j=0;j<5;j++) {
+          +        _titles[j] = [self label:titles[j] size:14];
+          +        UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items[j]];
+          +        NSInteger sel = prefs ? prefs[j].integerValue : (j == 1 ? 1 : 0);
+          +        seg.selectedSegmentIndex = MAX(0,MIN((NSInteger)items[j].count-1,sel));
+          +        seg.selectedSegmentTintColor = [UIColor colorWithRed:0.70 green:0.10 blue:0.08 alpha:1];
+          +        [seg setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor,
+          +                           NSFontAttributeName:[UIFont boldSystemFontOfSize:12]} forState:UIControlStateNormal];
+          +        [seg addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+          +        seg.accessibilityLabel = titles[j];
+          +        _choices[j] = seg;
+          +        [self addSubview:seg];
+          +        _fields[j] = [self label:@"" size:13];
+          +        _numbers[j] = [self label:@"" size:13];
+          +        _numbers[j].font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightMedium];
+          +        _numbers[j].textAlignment = NSTextAlignmentRight;
+          +        UISlider *s = [UISlider new];
+          +        [s addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
+          +        _sliders[j] = s;
+          +        [self addSubview:s];
+          +    }
+          +    _hint = [self label:@"" size:12];
+          +    _hint.numberOfLines = 2;
+          +    _hint.textColor = [UIColor colorWithWhite:0.68 alpha:1];
+          +    _reset = [UIButton buttonWithType:UIButtonTypeSystem];
+          +    [_reset setTitle:@"Reset this camera" forState:UIControlStateNormal];
+          +    _reset.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
+          +    _reset.layer.cornerRadius = 8;
+          +    [_reset addTarget:self action:@selector(resetView) forControlEvents:UIControlEventTouchUpInside];
+          +    [self addSubview:_reset];
+          +    [self refresh];
+          +    return self;
+          +}
+          +- (void)layoutSubviews {
+          +    [super layoutSubviews];
+          +    CGFloat w = MAX(1,self.bounds.size.width), y=0;
+          +    for (int j=0;j<5;j++) {
+          +        _titles[j].frame = CGRectMake(0,y,w,23);
+          +        _choices[j].frame = CGRectMake(0,y+26,w,36);
+          +        y += 70;
+          +        if (j==0) { _hint.frame = CGRectMake(0,y,w,30); y+=36; }
+          +    }
+          +    CGFloat label = MIN(125,w*0.30);
+          +    for (int j=0;j<5;j++) {
+          +        _fields[j].frame = CGRectMake(0,y,label,46);
+          +        _sliders[j].frame = CGRectMake(label+6,y+1,MAX(1,w-label-94),44);
+          +        _numbers[j].frame = CGRectMake(w-80,y,80,46);
+          +        y += 48;
+          +    }
+          +    _reset.frame = CGRectMake(0,y+4,w,42);
+          +}
+          +- (void)applyForDrive {
+          +    ac_visual_config((int)_choices[0].selectedSegmentIndex, (int)_choices[1].selectedSegmentIndex,
+          +                     (int)_choices[2].selectedSegmentIndex, (int)_choices[3].selectedSegmentIndex,
+          +                     (int)self.index, &_views[0][0], 30);
+          +}
+          +@end
+          AC_VISUALS_EOF
+
+      - name: Write graphics and controls patch 2 of 5
+        shell: bash
+        run: |
+          cat >> visuals.patch <<'AC_VISUALS_EOF'
+          diff --git a/ios/GameViewController.m b/ios/GameViewController.m
+          index b882cba..8f5e1f7 100644
+          --- a/ios/GameViewController.m
+          +++ b/ios/GameViewController.m
+          @@ -3,5 +3,5 @@
+           //  Phase 11: Assetto Corsa inspired mobile shell (menu, garage, tracks,
+           //  game modes, settings), Time Attack on the real AC lap timer, FPS limiter.
+          -//  The renderer, physics, content import and audio subsystems are unchanged.
+          +//  AC Visuals adds display and camera controls for native iOS.
+           //
+
+          @@ -19,4 +19,6 @@
+           #import <MetalKit/MetalKit.h>
+           #import <GameController/GameController.h>
+          +#import "ACDriveKeys.h"
+          +#import "ACVisuals.h"
+
+           #pragma mark - styled controls
+          @@ -255,4 +257,5 @@
+           // Settings controls
+           @property (nonatomic, strong) ACButton *fpsButton;
+          +@property (nonatomic, strong) ACVisualPanel *visualPanel;
+           @property (nonatomic, strong) ACButton *gameModeButton;
+           @property (nonatomic, strong) ACButton *unitsButton;
+          @@ -314,4 +317,9 @@
+           @property (nonatomic, assign) NSInteger thermalState;
+           @property (nonatomic, assign) unsigned long long metalFeatures;
+          +@property (nonatomic, assign) AKState acDriveKeys;
+          +@property (nonatomic, assign) float acKeyboardKph;
+          +@property (nonatomic, strong) UILabel *acKeyboardHelp;
+          +- (void)akUpdateStatus;
+          +- (void)akHardwareChanged:(NSNotification *)note;
+           @end
+
+          @@ -351,4 +359,7 @@
+               [nc addObserver:self selector:@selector(gamepadChanged:) name:GCControllerDidConnectNotification object:nil];
+               [nc addObserver:self selector:@selector(gamepadChanged:) name:GCControllerDidDisconnectNotification object:nil];
+          +
+          +    [nc addObserver:self selector:@selector(akHardwareChanged:) name:GCKeyboardDidConnectNotification object:nil];
+          +    [nc addObserver:self selector:@selector(akHardwareChanged:) name:GCKeyboardDidDisconnectNotification object:nil];
+               [nc addObserver:self selector:@selector(appWillResign:) name:UIApplicationWillResignActiveNotification object:nil];
+               [nc addObserver:self selector:@selector(appDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+          @@ -486,5 +497,15 @@
+               // --- Settings ---
+               self.settingsScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+          +    self.visualPanel = [[ACVisualPanel alloc] initWithFrame:CGRectZero];
+          +    [self.settingsScroll addSubview:self.visualPanel];
+               [self.settingsView addSubview:self.settingsScroll];
+          +
+          +    self.acKeyboardHelp = [[UILabel alloc] initWithFrame:CGRectZero];
+          +    self.acKeyboardHelp.numberOfLines = 0;
+          +    self.acKeyboardHelp.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+          +    self.acKeyboardHelp.textColor = [UIColor colorWithWhite:0.94 alpha:1];
+          +    self.acKeyboardHelp.accessibilityLabel = @"Hardware keyboard controls";
+          +    [self.settingsScroll addSubview:self.acKeyboardHelp];
+          +    [self akUpdateStatus];
+               ACButton *settingsBack = [[ACButton alloc] initWithTitle:@"‹ BACK" accent:NO];
+               [settingsBack addTarget:self action:@selector(showHome) forControlEvents:UIControlEventTouchUpInside];
+          @@ -492,5 +513,5 @@
+               [self.settingsView addSubview:settingsBack];
+
+          -    self.fpsButton = [[ACButton alloc] initWithTitle:@"FPS LIMIT: 60" accent:NO];
+          +    self.fpsButton = [[ACButton alloc] initWithTitle:@"FPS LIMIT: 30" accent:NO];
+               [self.fpsButton addTarget:self action:@selector(cycleFps) forControlEvents:UIControlEventTouchUpInside];
+               self.gameModeButton = [[ACButton alloc] initWithTitle:@"MODE: TIME ATTACK" accent:NO];
+          @@ -741,4 +762,6 @@
+                   if ([label.text isEqualToString:@"GRAPHICS"]) {
+                       self.fpsButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+          +            self.visualPanel.frame = CGRectMake(sx, y, sw, AVPanelHeight);
+          +            y += AVPanelHeight;
+                       self.gameModeButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+                       self.unitsButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+          @@ -749,4 +772,8 @@
+                       self.muteButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+                   } else if ([label.text isEqualToString:@"CONTROLS"]) {
+          +
+          +            CGFloat akH = ceil([self.acKeyboardHelp sizeThatFits:CGSizeMake(MAX(1, sw), CGFLOAT_MAX)].height);
+          +            self.acKeyboardHelp.frame = CGRectMake(sx, y, sw, akH);
+          +            y += akH + 12;
+                       self.sensitivitySlider.frame = CGRectMake(sx, y, sw, 26); y += 34;
+                       self.deadzoneSlider.frame = CGRectMake(sx, y, sw, 26); y += 34;
+          @@ -840,4 +867,12 @@
+           }
+
+          +- (void)releaseDriveResources {
+          +    self.renderReady = NO;
+          +    self.sessionOpen = NO;
+          +    ac_ios_render_destroy();
+          +    ac_ios_metal_destroy();
+          +    ac_pal_bridge_shutdown();
+          +}
+          +
+           - (void)menuButtonTapped {
+               if (!self.driving) return;
+          @@ -845,4 +880,6 @@
+               [self resetTransientInput];
+               self.driving = NO;
+          +    [self releaseDriveResources];
+          +    ac_ios_audio_suspend();
+               self.menuContainer.hidden = NO;
+               [self showHome];
+          @@ -860,4 +897,5 @@
+
+           - (void)applySettingsToUI {
+          +    [self akUpdateStatus];
+               uint32_t cap = ac_ios_fps_cap_for_index((int)self.settings.fpsCapIndex);
+               [self.fpsButton setTitle:[NSString stringWithFormat:@"FPS LIMIT: %@", cap ? @(cap).stringValue : @"AUTO"]
+          @@ -1011,7 +1049,6 @@
+               if (!self.acRootURL) { [self showMessage:@"Import your Assetto Corsa folder first"]; return; }
+               self.lastFrameTime = 0;
+          -    ac_ios_render_destroy();
+          -    ac_ios_metal_destroy();
+          -    self.renderReady = NO;
+          +    [self releaseDriveResources];
+          +    [self.visualPanel applyForDrive];
+               [self resetTransientInput];
+
+          @@ -1071,4 +1108,5 @@
+               char audioErr[256] = {0};
+               if (ac_ios_audio_init(audioErr, sizeof(audioErr)) == 0) {
+          +        ac_ios_audio_resume();
+                   ac_ios_audio_set_volumes(self.settings.masterVolume, self.settings.engineVolume,
+                                            self.settings.effectsVolume);
+          @@ -1095,4 +1133,5 @@
+               self.menuContainer.hidden = YES;
+               [self hideDrivingUI:NO];
+          +    self.validationPanel.hidden = YES; // This session already passed validation.
+               self.messageLabel.hidden = YES;
+               self.messageCloseButton.hidden = YES;
+          @@ -1104,5 +1143,27 @@
+           #pragma mark - Input lifetime
+
+          +- (void)akUpdateStatus {
+          +    NSString *connection = GCKeyboard.coalescedKeyboard.keyboardInput ? @"Connected" : @"Disconnected";
+          +    self.acKeyboardHelp.text = [NSString stringWithFormat:
+          +        @"Keyboard  •  %@\n"
+          +         "W / S   Accelerate / brake      A / D   Steer      Arrow keys also work\n"
+          +         "Space   Handbrake      Q / E   Shift down / up in manual\n"
+          +         "C   Camera      M or Esc   Menu      First slider   Steering sensitivity", connection];
+          +    self.acKeyboardHelp.accessibilityValue = self.acKeyboardHelp.text;
+          +    [self.view setNeedsLayout];
+          +}
+          +
+          +- (void)akHardwareChanged:(NSNotification *)note {
+          +    if (![NSThread isMainThread]) {
+          +        dispatch_async(dispatch_get_main_queue(), ^{ [self akHardwareChanged:note]; });
+          +        return;
+          +    }
+          +    _acDriveKeys = (AKState){0};
+          +    [self akUpdateStatus];
+          +}
+          +
+           - (void)resetTransientInput {
+          +    _acDriveKeys = (AKState){0};
+          +    _acKeyboardKph = 0.f;
+               [self.wheel setToNeutral];
+               [self.gasPedal setToNeutral];
+          @@ -1115,5 +1176,5 @@
+           - (void)gamepadChanged:(NSNotification *)note { [self resetTransientInput]; }
+           - (void)appWillResign:(NSNotification *)note { [self resetTransientInput]; [self.timing pause]; ac_ios_audio_suspend(); }
+          -- (void)appDidBecomeActive:(NSNotification *)note { [self resetTransientInput]; ac_ios_audio_resume(); }
+          +- (void)appDidBecomeActive:(NSNotification *)note { [self resetTransientInput]; if (self.driving) ac_ios_audio_resume(); }
+
+           - (void)gearUpTapped { self.gearUpPending = YES; }
+          @@ -1161,6 +1222,7 @@
+           - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
+               if (ac_ios_metal_is_ready()) {
+          -        CGFloat scale = view.contentScaleFactor;
+          -        uint32_t w = (uint32_t)(size.width * scale), h = (uint32_t)(size.height * scale);
+          +        // MTKView already supplies pixel dimensions.
+          +        if (size.width < 1 || size.height < 1) return;
+          +        uint32_t w = (uint32_t)size.width, h = (uint32_t)size.height;
+                   if (ac_ios_metal_resize(w, h) == 0 && self.renderReady) ac_ios_render_resize(w, h);
+               }
+          @@ -1168,4 +1230,5 @@
+
+           - (void)drawInMTKView:(MTKView *)view {
+          +    if (!self.driving || !self.sessionOpen) return;
+               CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+               double delta = self.lastFrameTime > 0 ? (now - self.lastFrameTime) : 1.0 / 60.0;
+          @@ -1178,4 +1241,17 @@
+
+               ACIosInputState input = [self pollInput];
+          +
+          +    BOOL akFocused = self.driving && self.view.window.isKeyWindow &&
+          +        UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+          +    GCKeyboardInput *akDevice = akFocused ? GCKeyboard.coalescedKeyboard.keyboardInput : nil;
+          +    unsigned akKeys = akDevice ? AKReadKeys(akDevice) : 0;
+          +    if (AKMerge(&_acDriveKeys, &input, akKeys, akDevice != nil, delta,
+          +                _acKeyboardKph, self.settings.steerSensitivity)) {
+          +        // Send one neutral frame before the stock menu pauses input polling.
+          +        ac_ios_set_input(input);
+          +        ac_pal_bridge_set_controls(0, 0, 0, 0, 0, 0, 0);
+          +        [self menuButtonTapped];
+          +        return;
+          +    }
+               ac_ios_set_input(input);
+               CFAbsoluteTime physicsStart = CFAbsoluteTimeGetCurrent();
+          @@ -1188,4 +1264,5 @@
+               float s[16] = {0};
+               ac_pal_bridge_snapshot(s);
+          +    _acKeyboardKph = s[0];
+               ac_ios_audio_set_state(s[1], s[3], s[4], s[0], s[2]);
+
+          diff --git a/ios/Info.plist b/ios/Info.plist
+          index e2a2412..7bd5a54 100644
+          --- a/ios/Info.plist
+          +++ b/ios/Info.plist
+          @@ -3,26 +3,44 @@
+           <plist version="1.0">
+           <dict>
+          -    <key>CFBundleDevelopmentRegion</key><string>en</string>
+          -    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+          -    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+          -    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          -    <key>CFBundleName</key><string>AC iOS Prototype</string>
+          -    <key>CFBundlePackageType</key><string>APPL</string>
+          -    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+          -    <key>CFBundleVersion</key><string>1</string>
+          -    <key>LSRequiresIPhoneOS</key><true/>
+          -    <key>UILaunchScreen</key><dict/>
+          -    <key>UIRequiredDeviceCapabilities</key>
+          -    <array><string>arm64</string><string>metal</string></array>
+          -    <key>UISupportedInterfaceOrientations</key>
+          -    <array>
+          -        <string>UIInterfaceOrientationLandscapeLeft</string>
+          -        <string>UIInterfaceOrientationLandscapeRight</string>
+          -    </array>
+          -    <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+          -    <key>UIFileSharingEnabled</key><true/>
+          -    <key>NSPhotoLibraryUsageDescription</key>
+          -    <string>Not used. The app reads only a car/track folder you import yourself.</string>
+          -    <key>ITSAppUsesNonExemptEncryption</key><false/>
+          +	<key>CFBundleDevelopmentRegion</key>
+          +	<string>en</string>
+          +	<key>CFBundleExecutable</key>
+          +	<string>$(EXECUTABLE_NAME)</string>
+          +	<key>CFBundleIdentifier</key>
+          +	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+          +	<key>CFBundleInfoDictionaryVersion</key>
+          +	<string>6.0</string>
+          +	<key>CFBundleName</key>
+          +	<string>AC iOS Prototype</string>
+          +	<key>CFBundlePackageType</key>
+          +	<string>APPL</string>
+          +	<key>CFBundleShortVersionString</key>
+          +	<string>0.1.0</string>
+          +	<key>CFBundleVersion</key>
+          +	<string>1</string>
+          +	<key>LSRequiresIPhoneOS</key>
+          +	<true/>
+          +	<key>UILaunchScreen</key>
+          +	<dict/>
+          +	<key>UIRequiredDeviceCapabilities</key>
+          +	<array>
+          +		<string>arm64</string>
+          +		<string>metal</string>
+          +	</array>
+          +	<key>UISupportedInterfaceOrientations</key>
+          +	<array>
+          +		<string>UIInterfaceOrientationLandscapeLeft</string>
+          +		<string>UIInterfaceOrientationLandscapeRight</string>
+          +	</array>
+          +	<key>LSSupportsOpeningDocumentsInPlace</key>
+          +	<true/>
+          +	<key>UIFileSharingEnabled</key>
+          +	<true/>
+          +	<key>NSPhotoLibraryUsageDescription</key>
+          +	<string>Not used. The app reads only a car/track folder you import yourself.</string>
+          +	<key>ITSAppUsesNonExemptEncryption</key>
+          +	<false/>
+          +	<key>CFBundleDisplayName</key>
+          +	<string>AC Visuals</string>
+           </dict>
+           </plist>
+          diff --git a/ios/exportOptions.plist b/ios/exportOptions.plist
+          index 9203fcf..ce3d10b 100644
+          --- a/ios/exportOptions.plist
+          +++ b/ios/exportOptions.plist
+          @@ -8,5 +8,5 @@
+               <key>provisioningProfiles</key>
+               <dict>
+          -        <key>com.aciosprototype.ac-ios-port</key>
+          +        <key>com.aciosprototype.ac-ios-port.visuals2</key>
+                   <string>REPLACE_WITH_YOUR_PROVISIONING_PROFILE_NAME</string>
+               </dict>
+          diff --git a/ios/ios_bridge.m b/ios/ios_bridge.m
+          index 7ce4a57..85a36e7 100644
+          --- a/ios/ios_bridge.m
+          +++ b/ios/ios_bridge.m
+          @@ -288,8 +288,5 @@ int ac_ios_lap_state(ACIosLapState *out) {
+           }
+
+          -uint64_t ac_ios_memory_footprint(void) {
+          -    // mach_task_basic_info has no phys_footprint on the iOS SDK. task_vm_info
+          -    // is the public API that reports the same Jetsam footprint (see Rust
+          -    // meminfo.rs, which uses TASK_VM_INFO_REV5).
+          +uint64_t ac_visual_memory(uint64_t *resident) {
+               task_vm_info_data_t info;
+               mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+          @@ -298,7 +295,12 @@ uint64_t ac_ios_memory_footprint(void) {
+                   return 0;
+               }
+          +    if (resident) *resident = (uint64_t)info.resident_size;
+               return (uint64_t)info.phys_footprint;
+           }
+
+          +uint64_t ac_ios_memory_footprint(void) {
+          +    return ac_visual_memory(NULL);
+          +}
+          +
+           int ac_ios_install_core_vtable(void) {
+               AcCoreVTable vtable = {0};
+          diff --git a/ios/project.yml b/ios/project.yml
+          index ce482be..f79433e 100644
+          --- a/ios/project.yml
+          +++ b/ios/project.yml
+          @@ -56,5 +56,5 @@ targets:
+                   public: true
+               settings:
+          -      PRODUCT_BUNDLE_IDENTIFIER: com.aciosprototype.ac-ios-port
+          +      PRODUCT_BUNDLE_IDENTIFIER: com.aciosprototype.ac-ios-port.visuals2
+                 PRODUCT_NAME: ac-ios-port
+                 INFOPLIST_FILE: Info.plist
+          diff --git a/rust/ac-ios-runtime/src/meminfo.rs b/rust/ac-ios-runtime/src/meminfo.rs
+          index 6a1949c..5b5440b 100644
+          --- a/rust/ac-ios-runtime/src/meminfo.rs
+          +++ b/rust/ac-ios-runtime/src/meminfo.rs
+          @@ -1,61 +1,11 @@
+          -//! iOS memory footprint instrumentation (public APIs only).
+          -//!
+          -//! `task_vm_info` with TASK_VM_INFO_REV5 gives phys_footprint, resident and
+          -//! limit_bytes - the same numbers Jetsam uses. No private APIs, no jailbreak.
+          -//! Events are emitted only at explicit load/drive/stage points, never per frame.
+          -
+          -use std::ffi::c_int;
+          +//! Use the SDK's native task_vm_info layout in ios_bridge.m.
+           use std::sync::atomic::{AtomicU64, Ordering};
+           use std::time::{SystemTime, UNIX_EPOCH};
+          -
+           pub(crate) static PEAK_FOOTPRINT: AtomicU64 = AtomicU64::new(0);
+
+          -#[repr(C)]
+          -#[derive(Default)]
+          -struct MachTaskBasicInfo {
+          -    virtual_size: u64,
+          -    resident_size: u64,
+          -    resident_size_peak: u64,
+          -    user_time: u64,
+          -    system_time: u64,
+          -    policy: i32,
+          -    suspend_count: i32,
+          -}
+          -
+          -#[repr(C)]
+          -#[derive(Default)]
+          -struct MachTaskVmInfo {
+          -    virtual_size: u64,
+          -    resident_size: u64,
+          -    resident_size_peak: u64,
+          -    device: u64,
+          -    device_peak: u64,
+          -    internal: u64,
+          -    internal_peak: u64,
+          -    external: u64,
+          -    external_peak: u64,
+          -    reusable: u64,
+          -    reusable_peak: u64,
+          -    purgeable_volatile_pmap: u64,
+          -    purgeable_volatile_resident: u64,
+          -    purgeable_volatile_virtual: u64,
+          -    compressed: u64,
+          -    compressed_peak: u64,
+          -    compressed_lifetime: u64,
+          -    phys_footprint: u64,
+          -    min_address: u64,
+          -    max_address: u64,
+          -}
+          -
+          -#[link(name = "System", kind = "dylib")]
+           extern "C" {
+          -    fn mach_task_self() -> u32;
+          -    fn task_info(task: u32, flavor: c_int, info: *mut u8, count: *mut u32) -> c_int;
+          +    fn ac_visual_memory(resident: *mut u64) -> u64;
+           }
+
+          -const TASK_BASIC_INFO: c_int = 5;
+          -const TASK_VM_INFO: c_int = 22;
+          -const TASK_VM_INFO_REV5_COUNT: u32 = 43;
+          -
+           #[derive(Clone, Copy, Default)]
+           pub struct MemSnapshot {
+          @@ -67,18 +17,8 @@ pub struct MemSnapshot {
+           pub(crate) fn sample() -> MemSnapshot {
+               let mut out = MemSnapshot::default();
+          -    unsafe {
+          -        let task = mach_task_self();
+          -        let mut vm: MachTaskVmInfo = std::mem::zeroed();
+          -        let mut count = TASK_VM_INFO_REV5_COUNT;
+          -        if task_info(task, TASK_VM_INFO, &mut vm as *mut _ as *mut u8, &mut count) == 0 {
+          -            out.footprint_mb = vm.phys_footprint as f64 / 1024.0 / 1024.0;
+          -            out.resident_mb = vm.resident_size as f64 / 1024.0 / 1024.0;
+          -        }
+          -        let mut basic: MachTaskBasicInfo = std::mem::zeroed();
+          -        let mut bcount = 5u32;
+          -        if task_info(task, TASK_BASIC_INFO, &mut basic as *mut _ as *mut u8, &mut bcount) == 0 {
+          -            let _ = basic;
+          -        }
+          -    }
+          +    let mut resident = 0u64;
+          +    let bytes = unsafe { ac_visual_memory(&mut resident) };
+          +    out.footprint_mb = bytes as f64 / 1048576.0;
+          +    out.resident_mb = resident as f64 / 1048576.0;
+               let f = (out.footprint_mb * 100.0) as u64;
+               let prev = PEAK_FOOTPRINT.fetch_max(f, Ordering::Relaxed);
+          AC_VISUALS_EOF
+
+      - name: Write graphics and controls patch 3 of 5
+        shell: bash
+        run: |
+          cat >> visuals.patch <<'AC_VISUALS_EOF'
+          diff --git a/rust/ac-ios-runtime/src/render.rs b/rust/ac-ios-runtime/src/render.rs
+          index 22abfd6..66308cb 100644
+          --- a/rust/ac-ios-runtime/src/render.rs
+          +++ b/rust/ac-ios-runtime/src/render.rs
+          @@ -19,4 +19,82 @@ use crate::metal::with_chain;
+           use crate::with_session;
+
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +use rustyac_game::render::scene::{CameraMode, Drivable, rotate_pitch};
+          +const VIEWS: [&str;6] = ["chase","chase2","cockpit","dash","bonnet","bumper"];
+          +const CAM_DEFAULTS: [[f32;5];6] = [
+          +    [60.,3.,1.4,2.,3.], [60.,3.9,1.9,-1.,3.],
+          +    [54.,0.,0.,0.,0.], [54.,0.,0.,0.,0.],
+          +    [60.,0.,0.,0.,0.], [60.,0.,0.,0.,0.],
+          +];
+          +#[derive(Clone,Copy)]
+          +struct VisualSettings {
+          +    quality: usize, look: usize, sun: usize, reflections: usize, initial: usize,
+          +    views: [[f32;5];6],
+          +}
+          +thread_local! {
+          +    static VISUALS: std::cell::Cell<VisualSettings> = const { std::cell::Cell::new(VisualSettings {
+          +        quality:0, look:1, sun:0, reflections:0, initial:0, views:CAM_DEFAULTS,
+          +    }) };
+          +}
+          +
+          +/// The caller provides six contiguous rows of five floats for the duration of this call.
+          +#[no_mangle]
+          +pub unsafe extern "C" fn ac_visual_config(quality:c_int, look:c_int, sun:c_int, reflections:c_int,
+          +                                         initial:c_int, rows:*const f32, count:c_int) {
+          +    if rows.is_null() || count != 30 {return;}
+          +    let src = unsafe { std::slice::from_raw_parts(rows,30) };
+          +    let mut cfg = VisualSettings {
+          +        quality:quality.clamp(0,3) as usize, look:look.clamp(0,2) as usize,
+          +        sun:sun.clamp(0,3) as usize, reflections:reflections.clamp(0,2) as usize,
+          +        initial:initial.clamp(0,5) as usize, views:CAM_DEFAULTS,
+          +    };
+          +    for (i,row) in cfg.views.iter_mut().enumerate() {
+          +        let bounds = if i<2 { [(35.,90.),(1.8,7.),(0.6,3.5),(-15.,15.),(1.,12.)] }
+          +                     else { [(30.,90.),(-0.6,0.6),(-0.4,0.5),(-15.,15.),(-0.5,0.5)] };
+          +        for (j,value) in row.iter_mut().enumerate() {
+          +            let v = src[i*5+j];
+          +            if v.is_finite() { *value = v.clamp(bounds[j].0,bounds[j].1); }
+          +        }
+          +    }
+          +    VISUALS.set(cfg);
+          +}
+          +impl VisualSettings {
+          +    fn profile(&self, track:&str) -> usize {
+          +        if self.quality != 0 {return self.quality-1;}
+          +        let track = track.to_ascii_lowercase();
+          +        if track.contains("nordsch") || track.contains("nords_") || track.contains("touristenfahrten") {0} else {1}
+          +    }
+          +    fn start(&self, shape:&CarShape) -> Result<DrivingCamera,String> {
+          +        let mut camera = DrivingCamera::from_name(VIEWS[self.initial], shape)?;
+          +        for i in 0..2 {
+          +            let [_,distance,height,pitch,_] = self.views[i];
+          +            camera.chase[i] = (distance,height,pitch.to_radians());
+          +        }
+          +        Ok(camera)
+          +    }
+          +    fn update(&self, camera:&mut DrivingCamera, view:&CarView, shape:&CarShape, dt:f32) -> CameraFrame {
+          +        let i = match camera.mode {
+          +            CameraMode::Cockpit => 2,
+          +            CameraMode::Drivable => match camera.drivable {
+          +                Drivable::Chase => 0, Drivable::Chase2 => 1, Drivable::Dash => 3,
+          +                Drivable::Bonnet => 4, Drivable::Bumper => 5,
+          +            },
+          +            _ => return camera.update(view,shape,view.acc_g,dt),
+          +        };
+          +        let [fov,forward,up,pitch,side] = self.views[i];
+          +        if i < 2 { camera.chase_filter = side; }
+          +        let mut frame = camera.update(view,shape,view.acc_g,dt);
+          +        frame.fov = fov;
+          +        if i >= 2 {
+          +            for axis in 0..3 {
+          +                let offset = side*frame.matrix[0][axis] + up*frame.matrix[1][axis] - forward*frame.matrix[2][axis];
+          +                frame.matrix[3][axis] += offset;
+          +            }
+          +            frame.matrix = rotate_pitch(&frame.matrix,pitch.to_radians());
+          +        }
+          +        frame
+          +    }
+          +}
+          +
+           struct RenderState {
+               renderer: Box<AcRenderer>,
+          @@ -112,20 +190,26 @@ unsafe fn render_init_inner(
+                   let race_reader = rustyac_physics::data::ini::IniReader::load_race(&race_path).ok();
+                   let look = rustyac_game::render::ac::RaceLook::of(race_reader.as_ref());
+          +        let cfg = VISUALS.get();
+          +        let track = info.track_folder.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+          +        let q = cfg.profile(&format!("{track}/{}",info.track_layout));
+          +        rustyac_render::mobile::configure(q,cfg.look);
+          +        let live = match cfg.reflections {0 => q == 2, 1 => false, _ => true};
+          +        eprintln!("[VISUALS] track={track} quality={q} live={live} look={} camera={}",cfg.look,VIEWS[cfg.initial]);
+                   let options = AcOptions {
+                       warp: false,
+                       gpu_log: None,
+                       game: root,
+          -            sun_angle: look.sun_angle,
+          +            sun_angle: [look.sun_angle, 0.0, 38.0, 58.0][cfg.sun],
+                       weather: look.weather.clone(),
+                       skin: info.skin.clone(),
+                       video_exact: false,
+          -            cube_faces: None,
+          -            mirror_size: None,
+          -            sun_animation: look.sun_animation,
+          +            cube_faces: Some(if live {1} else {0}),
+          +            mirror_size: Some([0,256,512][q]),
+          +            sun_animation: if cfg.sun==0 {look.sun_animation} else {None},
+                       groove: look.groove,
+          -            mirror_hq: None,
+          -            world_detail: None,
+          +            mirror_hq: Some(false),
+          +            world_detail: Some([3,5,5][q]),
+                       render_seed: info.render_seed,
+          -            cube_size: None,
+          +            cube_size: Some([128,256,512][q]),
+                       ideal_line: false,
+                       session_type: look.session_type.unwrap_or(4), // race.ini, else hotlap
+          @@ -133,8 +217,8 @@ unsafe fn render_init_inner(
+                       video_ini: None,
+                       preset: None,
+          -            aa_samples: None,
+          -            post: None,
+          -            fxaa: None,
+          -            motion_blur: None,
+          +            aa_samples: Some(1),
+          +            post: Some(false),
+          +            fxaa: Some(false),
+          +            motion_blur: Some(0.0),
+                       hdr_levels: false,
+                       own_dir: None,
+          @@ -143,5 +227,5 @@ unsafe fn render_init_inner(
+                   let mut renderer = Box::new(AcRenderer::new(width, height, options)?);
+                   if let Some(folder) = &info.track_folder {
+          -            renderer.load_track(folder, &info.track_layout)?;
+          +            renderer.load_track_shared(folder, &info.track_layout, real.sim.track.clone())?;
+                   }
+                   renderer.set_cars_to_be_loaded(1);
+          @@ -149,5 +233,5 @@ unsafe fn render_init_inner(
+                   renderer.finish_loading()?;
+                   let shape = CarShape::of(&info);
+          -        let camera = DrivingCamera::chase();
+          +        let camera = cfg.start(&shape)?;
+                   Ok::<_, String>((renderer, shape, camera))
+               });
+          @@ -209,6 +293,5 @@ pub unsafe extern "C" fn ac_ios_render_frame(session: *mut c_void) -> c_int {
+
+                       let view = with_session(session, |real| CarView::capture(&real.sim, 0.0))?;
+          -            let camera_frame: CameraFrame =
+          -                state.camera.update(&view, &state.shape, view.acc_g, dt);
+          +            let camera_frame = VISUALS.get().update(&mut state.camera, &view, &state.shape, dt);
+                       let hud = HudInfo { hidden: true, ..Default::default() };
+
+          diff --git a/scripts/audit_unsigned_ipa.py b/scripts/audit_unsigned_ipa.py
+          index 1471205..0357387 100644
+          --- a/scripts/audit_unsigned_ipa.py
+          +++ b/scripts/audit_unsigned_ipa.py
+          @@ -38,5 +38,5 @@ def main() -> int:
+                   if plist_path in names:
+                       info = plistlib.loads(zf.read(plist_path))
+          -            add("bundle id", info.get("CFBundleIdentifier") == "com.aciosprototype.ac-ios-port",
+          +            add("bundle id", info.get("CFBundleIdentifier") == "com.aciosprototype.ac-ios-port.visuals2",
+                           str(info.get("CFBundleIdentifier")))
+                       exe = app + (info.get("CFBundleExecutable") or "")
+          diff --git a/scripts/verify_ios_project.py b/scripts/verify_ios_project.py
+          index dd0f28e..5805a53 100644
+          --- a/scripts/verify_ios_project.py
+          +++ b/scripts/verify_ios_project.py
+          @@ -74,5 +74,5 @@ check("PAL ARM64 object min iOS == 16.0", minos in {"16.0", "16.0.0"},
+
+           # 5. Signing / bundle id consistency.
+          -bundle = "com.aciosprototype.ac-ios-port"
+          +bundle = "com.aciosprototype.ac-ios-port.visuals2"
+           check("bundle id in project", bundle in project)
+           check("bundle id in export options", bundle in export)
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-game/src/render/ac.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-game/src/render/ac.rs
+          index 695b017..af9f195 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-game/src/render/ac.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-game/src/render/ac.rs
+          @@ -590,5 +590,5 @@ pub struct AcRenderer {
+               heat_speed: f32,
+               pit_marker: Option<rustyac_render::pit_crew::PitIndicator>,
+          -    pit_setup: Option<(NodeId, PathBuf, Vec<Mat44f>, rustyac_physics::track::Track)>,
+          +    pit_setup: Option<(NodeId, PathBuf, Vec<Mat44f>, std::sync::Arc<rustyac_physics::track::Track>)>,
+               /// the gates of a time-attack session (`TimeAttack`) and the time lines of the track
+               gates: Option<std::rc::Rc<std::cell::RefCell<rustyac_render::time_attack::TimeAttackGates>>>,
+          @@ -700,4 +700,10 @@ impl AcRenderer {
+                   }
+                   let cube_size = options.cube_size.unwrap_or(cube_size);
+          +        #[cfg(target_os="ios")]
+          +        {
+          +            let q = rustyac_render::mobile::quality();
+          +            video.shadow_map_size = [1024,2048,2048][q];
+          +            video.anisotropic = [4,8,16][q];
+          +        }
+                   if options.preset.is_some() {
+                       notes.retain(|n| !n.contains("[CUBEMAP] SIZE=0"));
+          @@ -978,13 +984,32 @@ FILTER=default
+               /// `TrackAvatar::init3D` 0x1401c8740 and the lighting part of `TrackAvatar::TrackAvatar`.
+               pub fn load_track(&mut self, folder: &Path, layout: &str) -> Result<String, String> {
+          +        self.load_track_shared(folder, layout, None)
+          +    }
+          +
+          +    /// Share the simulation's loaded physics track for pit rays and timing gates.
+          +    pub fn load_track_shared(&mut self, folder:&Path, layout:&str,
+          +            shared:Option<std::sync::Arc<rustyac_physics::track::Track>>) -> Result<String,String> {
+                   let started = Instant::now();
+                   let models = rustyac_physics::track::loader::track_models(folder, layout)?;
+                   let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                   let model = self.scene.node(&format!("TRACK {name}"));
+          +        let mut keep = std::collections::HashSet::new();
+          +        let stream = cfg!(target_os="ios") && rustyac_render::mobile::quality()==0;
+          +        if stream {
+          +            let data = if layout.is_empty() {folder.to_path_buf()} else {folder.join(layout)};
+          +            if let Ok(ini) = IniReader::load(&data.join("data/camera_facing.ini")) {
+          +                for index in 0usize.. {
+          +                    let section = format!("CAMERA_FACING_{index}");
+          +                    if !ini.has_section(&section) {break;}
+          +                    keep.insert(ini.get_string(&section,"SURFACE"));
+          +                }
+          +            }
+          +        }
+                   let mut io = Kn5Io::new();
+                   for entry in &models {
+                       let filename = path_text(&entry.file);
+                       io.skin_override_path.push(format!("{}/texture", rustyac_render::model::get_path(&filename)));
+          -            let top = io.load(&mut self.graphics, &mut self.scene, &filename, &entry.file)?;
+          +            let top = io.load_with_static_upload(&mut self.graphics, &mut self.scene, &filename,
+          +                &entry.file, stream.then_some(&keep))?;
+                       self.scene.add_child(model, top);
+                       self.scene.nodes[top].matrix = rustyac_physics::track::loader::top_node_matrix(&self.scene.nodes[top].matrix, entry.position, entry.rotation);
+          @@ -1001,15 +1026,22 @@ FILTER=default
+                   // the track as the physics has it: the rays of the ideal line and of the pit crew, the
+                   // pit boxes where initRespawnPositionSet put them
+          -        match rustyac_physics::track::loader::load_track(folder, layout) {
+          -            Ok((track, _)) => {
+          +        let physics = match shared {
+          +            Some(track) => Ok(track),
+          +            None => rustyac_physics::track::loader::load_track(folder,layout)
+          +                .map(|(track,_)| std::sync::Arc::new(track)),
+          +        };
+          +        match physics {
+          +            Ok(track) => {
+                           // TrackAvatar::TrackAvatar: the ideal line, from data/ideal_line.ai or else the AI line
+          -                match self.build_ideal_line(&track, &data) {
+          -                    Ok(line) => {
+          -                        self.scene.compile(&self.graphics, line);
+          -                        self.scene.add_child(self.track_node, line);
+          -                        self.scene.nodes[line].is_active = self.ideal_on;
+          -                        self.ideal_line = Some(line);
+          +                if !cfg!(target_os="ios") || self.ideal_on {
+          +                    match self.build_ideal_line(&track, &data) {
+          +                        Ok(line) => {
+          +                            self.scene.compile(&self.graphics, line);
+          +                            self.scene.add_child(self.track_node, line);
+          +                            self.scene.nodes[line].is_active = self.ideal_on;
+          +                            self.ideal_line = Some(line);
+          +                        }
+          +                        Err(message) => println!("no ideal line: {message}"),
+                               }
+          -                    Err(message) => println!("no ideal line: {message}"),
+                           }
+                           // TimeAttack::TimeAttack (a time-attack session): the gates of data/overlays.ini
+          AC_VISUALS_EOF
+
+      - name: Write graphics and controls patch 4 of 5
+        shell: bash
+        run: |
+          cat >> visuals.patch <<'AC_VISUALS_EOF'
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/kgl_wgpu.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/kgl_wgpu.rs
+          index b667366..ec3c259 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/kgl_wgpu.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/kgl_wgpu.rs
+          @@ -137,4 +137,5 @@ pub struct View(Rc<ViewInner>);
+
+           pub struct SamplerInner {
+          +    filtered: wgpu::Sampler,
+               plain: wgpu::Sampler,
+               comparison: wgpu::Sampler,
+          @@ -276,5 +277,5 @@ struct Program {
+           #[derive(Clone, PartialEq, Eq, Hash)]
+           struct PipelineKey {
+          -    program: (u32, u32),
+          +    program: (u32, u32, bool, bool),
+               layout: u32,
+               stride: u32,
+          @@ -320,7 +321,7 @@ struct Replay {
+               /// counts the flushes of the upload buffer (a copy in it is good for one)
+               epoch: u64,
+          -    programs: HashMap<(u32, u32), Option<Rc<Program>>>,
+          +    programs: HashMap<(u32, u32, bool, bool), Option<Rc<Program>>>,
+               pipelines: HashMap<PipelineKey, Option<Rc<wgpu::RenderPipeline>>>,
+          -    blits: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+          +    blits: HashMap<(wgpu::TextureFormat,usize), wgpu::RenderPipeline>,
+               depth_copy: Option<wgpu::RenderPipeline>,
+               warned: std::collections::HashSet<String>,
+          @@ -628,4 +629,5 @@ impl Kgl {
+                   let default_comparison_cfg = default_sampler_config(default_filterable, true);
+                   let default_sampler = Sampler(Rc::new(SamplerInner {
+          +            filtered: device.create_sampler(&sampler_descriptor(default_sampler_config(true,false), wgpu::AddressMode::ClampToEdge)),
+                       plain: device.create_sampler(&sampler_descriptor(default_plain_cfg, wgpu::AddressMode::ClampToEdge)),
+                       comparison: device.create_sampler(&sampler_descriptor(default_comparison_cfg, wgpu::AddressMode::ClampToEdge)),
+          @@ -849,5 +851,6 @@ impl Kgl {
+                   let plain = self.device.create_sampler(&sampler_descriptor(plain_cfg, address));
+                   let comparison = self.device.create_sampler(&sampler_descriptor(comparison_cfg, address));
+          -        let sampler = Sampler(Rc::new(SamplerInner { plain, comparison }));
+          +        let filtered = self.device.create_sampler(&sampler_descriptor(sampler_config(kind, true, max_anisotropy, false), address));
+          +        let sampler = Sampler(Rc::new(SamplerInner { plain, comparison, filtered }));
+                   let name = kgl_log::sampler_name(kind, clamp, max_anisotropy, mip_lod_bias);
+                   kgl_log::set_name(key(&sampler.0), &name);
+          @@ -1036,7 +1039,11 @@ impl Kgl {
+                       Some(self.buffer(None, data, byte_size))
+                   } else {
+          -            let mut data = bytes.to_vec();
+          -            data.resize(byte_size, 0);
+          -            let gpu = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vertices"), contents: &data, usage: wgpu::BufferUsages::VERTEX });
+          +            let mut padded;
+          +            let data = if bytes.len() >= byte_size { &bytes[..byte_size] } else {
+          +                padded = bytes.to_vec();
+          +                padded.resize(byte_size, 0);
+          +                padded.as_slice()
+          +            };
+          +            let gpu = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("vertices"), contents: data, usage: wgpu::BufferUsages::VERTEX });
+                       Some(self.buffer(Some(gpu), Vec::new(), byte_size))
+                   };
+          @@ -1301,5 +1308,5 @@ impl Kgl {
+                   self.end_pass();
+                   let tex = &tex.0;
+          -        let pipeline = self.blit_pipeline(tex.format);
+          +        let pipeline = self.blit_pipeline(tex.format,0);
+                   let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+                   let mut replay = self.replay.borrow_mut();
+          @@ -1382,4 +1389,9 @@ impl Kgl {
+                       );
+                   }
+          +        if cfg!(target_os="ios") && crate::mobile::uploaded(levels.iter().map(|(data,_)| data.len() as u64).sum()) {
+          +            // Flush staging buffers incrementally while loading large scenes.
+          +            self.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+          +            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+          +        }
+                   let tex = Rc::new(Tex { texture, format: f, width, height, samples: 1, depth: false, written: Cell::new(0), copy: RefCell::new(None) });
+                   Ok(self.view(&tex, None, false, 0, levels.len().max(1) as u32, 0, 1))
+          @@ -1461,6 +1473,6 @@ impl Kgl {
+               /// `cover`: alpha to coverage on one sample, which WebGPU does not have: the pixel is kept
+               /// where the alpha is at least a half, as Direct3D 11 does.
+          -    fn program(&self, vs: &VertexShader, ps: &PixelShader, cover: bool) -> Option<Rc<Program>> {
+          -        let k = (vs.0.id, ps.0.id | if cover { 1 << 31 } else { 0 });
+          +    fn program(&self, vs: &VertexShader, ps: &PixelShader, cover: bool, filterable: bool) -> Option<Rc<Program>> {
+          +        let k = (vs.0.id, ps.0.id, cover, filterable);
+                   if let Some(p) = self.replay.borrow().programs.get(&k) {
+                       return p.clone();
+          @@ -1489,5 +1501,4 @@ impl Kgl {
+                               .map(|c| wgpu::BindGroupLayoutEntry { binding: c.slot, visibility: vis(c.vertex, c.pixel), ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None })
+                               .collect();
+          -                let filterable = self.features.contains(wgpu::Features::FLOAT32_FILTERABLE);
+                           let texs: Vec<_> = t
+                               .textures
+          @@ -1737,9 +1748,9 @@ impl Kgl {
+               }
+
+          -    fn blit_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+          +    fn blit_pipeline(&self, format: wgpu::TextureFormat, look: usize) -> wgpu::RenderPipeline {
+                   let mut replay = self.replay.borrow_mut();
+                   replay
+                       .blits
+          -            .entry(format)
+          +            .entry((format,look))
+                       .or_insert_with(|| {
+                           let source = format!(
+          @@ -1749,4 +1760,9 @@ impl Kgl {
+                               @fragment fn fs(v: V) -> @location(0) vec4<f32> {{ return textureSampleLevel(src, smp, v.uv, 0.0); }}"
+                           );
+          +                let source = if look == 0 {source} else {
+          +                    let fs = include_str!("mobile_present.wgsl");
+          +                    let fs = if look == 2 {fs.replace("punch: f32 = 1.0", "punch: f32 = 1.65")} else {fs.to_owned()};
+          +                    format!("{FULLSCREEN_VS}\n{fs}")
+          +                };
+                           let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("kgl blit"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+                           self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+          @@ -1823,5 +1839,5 @@ impl Kgl {
+                       screen.0.view.clone()
+                   };
+          -        let pipeline = self.blit_pipeline(format);
+          +        let pipeline = self.blit_pipeline(format, if cfg!(target_os="ios") {crate::mobile::look()} else {0});
+                   let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+                   let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+          @@ -1882,7 +1898,22 @@ impl Kgl {
+                   drop(b);
+                   let cover = blend == 2 && samples == 1 && !EXPERIMENT_NO_ALPHA_TO_COVERAGE.load(std::sync::atomic::Ordering::Relaxed);
+          -        let Some(program) = self.program(&vs, &ps, cover) else {
+          -            return;
+          -        };
+          +        let mut filtered = self.features.contains(wgpu::Features::FLOAT32_FILTERABLE);
+          +        let Some(mut program) = self.program(&vs, &ps, cover, filtered) else {return;};
+          +        // An iOS adapter can filter ordinary RGBA surfaces even without the
+          +        // optional feature for 32-bit float channels. Fall back for mixed draws.
+          +        if cfg!(target_os="ios") && !filtered && program.t.samplers.iter().any(|s| !s.comparison)
+          +            && program.t.textures.iter().all(|u| {
+          +                if u.depth {return true;}
+          +                if u.dimension == 4 || matches!(u.return_type, 3|4) {return false;}
+          +                textures.get(u.slot as usize).and_then(|s| s.as_ref()).is_none_or(|v| {
+          +                    !v.0.tex.depth && !matches!(v.0.tex.format, wgpu::TextureFormat::R32Float
+          +                        | wgpu::TextureFormat::Rg32Float | wgpu::TextureFormat::Rgba32Float)
+          +                })
+          +            }) {
+          +            if let Some(variant) = self.program(&vs, &ps, cover, true) {
+          +                program = variant;
+          +                filtered = true;
+          +            }
+          +        }
+                   // a pixel shader that writes depth with no depth target bound: Direct3D 11 drops the
+                   // depth, WebGPU wants an attachment, so it gets one of its own with the test off
+          @@ -1896,5 +1927,5 @@ impl Kgl {
+                   let indexed = matches!(call, Call::Indexed(..));
+                   let key = PipelineKey {
+          -            program: (vs.0.id, ps.0.id),
+          +            program: (vs.0.id, ps.0.id, cover, filtered),
+                       layout: layout.0.id,
+                       stride,
+          @@ -1929,5 +1960,5 @@ impl Kgl {
+                       .map(|s| {
+                           let bound = samplers.get(s.slot as usize).and_then(|v| v.clone()).unwrap_or_else(|| self.default_sampler.clone());
+          -                (s.slot, if s.comparison { bound.0.comparison.clone() } else { bound.0.plain.clone() })
+          +                (s.slot, if s.comparison { bound.0.comparison.clone() } else if filtered { bound.0.filtered.clone() } else { bound.0.plain.clone() })
+                       })
+                       .collect();
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/lib.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/lib.rs
+          index 80a0e43..4d80299 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/lib.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/lib.rs
+          @@ -93,3 +93,4 @@ pub mod yebis_heat;
+           pub mod yebis_tex;
+           pub mod yebis_tfxo;
+          +pub mod mobile;
+           pub mod texture_fallback;
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile.rs
+          new file mode 100644
+          index 0000000..faa25fd
+          --- /dev/null
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile.rs
+          @@ -0,0 +1,65 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +//! Per-render-session controls. Both the loader and the draw loop use the Metal thread.
+          +use std::cell::Cell;
+          +thread_local! {
+          +    static QUALITY: Cell<usize> = const { Cell::new(1) };
+          +    static LOOK: Cell<usize> = const { Cell::new(1) };
+          +    static LOADED: Cell<u64> = const { Cell::new(0) };
+          +    static STAGED: Cell<u64> = const { Cell::new(0) };
+          +    static KEY: Cell<bool> = const { Cell::new(false) };
+          +}
+          +pub fn configure(quality: usize, look: usize) {
+          +    QUALITY.set(quality.min(2));
+          +    LOOK.set(look.min(2));
+          +    LOADED.set(0);
+          +    STAGED.set(0);
+          +    KEY.set(false);
+          +}
+          +pub fn quality() -> usize { QUALITY.get() }
+          +pub fn look() -> usize { LOOK.get() }
+          +pub fn texture_name(path: &str) {
+          +    if !cfg!(target_os="ios") { return; }
+          +    let name = path.rsplit([':', '/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+          +    KEY.set(["asphalt","asfalt","road","tarmac","kerb","curb","carpaint","livery","body","cockpit","dashboard","interior","ext_skin"]
+          +        .iter().any(|s| name.contains(*s)));
+          +}
+          +// Soft threshold for uploaded image bytes only. Meshes, attachments and the
+          +// physics world have separate costs. Never treat this as total process memory.
+          +pub fn target(w: u32, h: u32) -> (u32,u32) {
+          +    let q = quality();
+          +    let used = LOADED.get() >> 20;
+          +    let mark = [230,460,690][q];
+          +    let key = KEY.get();
+          +    let cap: u32 = if used >= mark + 160 { 256 }
+          +        else if used >= mark { if key { 512 } else { 384 } }
+          +        else if key { [1024,1536,2048][q] }
+          +        else { [512,1024,1280][q] };
+          +    let scale = ((cap as f64) / (f64::from(w) * f64::from(h)).sqrt())
+          +        .min(1.0).min(8192.0 / f64::from(w.max(h)));
+          +    (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1))
+          +}
+          +pub fn uploaded(bytes: u64) -> bool {
+          +    LOADED.set(LOADED.get().saturating_add(bytes));
+          +    let total = STAGED.get().saturating_add(bytes);
+          +    let drain = total >= (32 << 20);
+          +    STAGED.set(if drain {0} else {total});
+          +    drain
+          +}
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    #[test] fn adaptive_caps() {
+          +        configure(0,1);
+          +        assert_eq!(target(4096,4096),(512,512));
+          +        assert!(!uploaded(20 << 20));
+          +        assert!(uploaded(12 << 20));
+          +        KEY.set(true);
+          +        assert_eq!(target(4096,4096),(1024,1024));
+          +        uploaded(400 << 20);
+          +        assert_eq!(target(4096,4096),(256,256));
+          +        configure(2,0);
+          +        KEY.set(true);
+          +        assert_eq!(target(4096,4096),(2048,2048));
+          +        assert_eq!(target(8,4),(8,4));
+          +    }
+          +}
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile_present.wgsl b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile_present.wgsl
+          new file mode 100644
+          index 0000000..7c26d60
+          --- /dev/null
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/mobile_present.wgsl
+          @@ -0,0 +1,40 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Final display pass only. Keep reflection mips and UI render targets untouched.
+          +@group(0) @binding(0) var src: texture_2d<f32>;
+          +@group(0) @binding(1) var smp: sampler;
+          +const punch: f32 = 1.0;
+          +fn read_color(p: vec2<f32>) -> vec3<f32> {
+          +    return textureSampleLevel(src, smp, p, 0.0).rgb;
+          +}
+          +fn luma(c: vec3<f32>) -> f32 {
+          +    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+          +}
+          +@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+          +    let px = vec2<f32>(1.0) / vec2<f32>(textureDimensions(src, 0));
+          +    let u = v.uv;
+          +    let c = read_color(u);
+          +    let n = read_color(u - vec2<f32>(0.0, px.y));
+          +    let s = read_color(u + vec2<f32>(0.0, px.y));
+          +    let e = read_color(u + vec2<f32>(px.x, 0.0));
+          +    let w = read_color(u - vec2<f32>(px.x, 0.0));
+          +    let lo = min(c,min(min(n,s),min(e,w)));
+          +    let hi = max(c,max(max(n,s),max(e,w)));
+          +    let local = luma(hi - lo);
+          +    let edge = smoothstep(0.045, 0.22, local);
+          +    // Sample along the local edge, leaving isolated features intact.
+          +    var aa = c;
+          +    let dir = vec2<f32>(luma(n-s), luma(e-w));
+          +    let mag = dot(dir,dir);
+          +    if (edge > 0.02 && mag > 0.002) {
+          +        let step_uv = dir * inverseSqrt(mag) * px * 0.72;
+          +        let pair = 0.5 * (read_color(u - step_uv) + read_color(u + step_uv));
+          +        aa = mix(c, clamp(pair,lo,hi), 0.64 * edge);
+          +    }
+          +    // Texture microcontrast, bounded by local colours to avoid bright outlines.
+          +    let detail = c - 0.25 * (n + s + e + w);
+          +    let rgb = clamp(aa + (0.40 * punch * (1.0 - edge)) * detail, lo, hi);
+          +    let y = clamp(luma(rgb),0.0,1.0);
+          +    let tone = 0.28 * punch * y * (1.0 - y) * (y - 0.42);
+          +    let graded = vec3<f32>(y + tone) + (rgb - vec3<f32>(y)) * (1.0 + 0.045 * punch);
+          +    return vec4<f32>(clamp(graded, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+          +}
+          AC_VISUALS_EOF
+
+      - name: Write graphics and controls patch 5 of 5
+        shell: bash
+        run: |
+          cat >> visuals.patch <<'AC_VISUALS_EOF'
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/model.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/model.rs
+          index f00a00d..51052d5 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/model.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/model.rs
+          @@ -81,4 +81,11 @@ impl Kn5Io {
+               /// file is.
+               pub fn load(&self, graphics: &mut Graphics, scene: &mut Scene, filename: &str, file: &Path) -> Result<NodeId, String> {
+          +        self.load_with_static_upload(graphics,scene,filename,file,None)
+          +    }
+          +
+          +    /// With a keep list, upload static meshes during KN5 reading and free host
+          +    /// buffers immediately. Preserve surfaces used by later CPU placement.
+          +    pub fn load_with_static_upload(&self, graphics: &mut Graphics, scene: &mut Scene,
+          +            filename: &str, file: &Path, keep: Option<&std::collections::HashSet<String>>) -> Result<NodeId,String> {
+                   println!("LOADING MODEL {filename}");
+                   let kn5 = Kn5::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+          @@ -129,4 +136,7 @@ impl Kn5Io {
+                           };
+                       }
+          +            let paint = cfg!(target_os="ios") && crate::mobile::look() != 0
+          +                && (m.shader.display().to_ascii_lowercase().contains("carpaint")
+          +                    || m.name.display().to_ascii_lowercase().contains("carpaint"));
+                       for p in &m.properties {
+                           let name = p.name.display();
+          @@ -140,4 +150,11 @@ impl Kn5Io {
+                           mat.update_var(index, |v| v.f_value4 = p.value4);
+                           #[allow(clippy::neg_cmp_op_on_partial_ord)]
+          +                if paint && (mat.vars[index].name == "ksSpecular" || mat.vars[index].name == "fresnelC") {
+          +                    let original = mat.vars[index].f_value;
+          +                    if original > 0.0 && original < 1.0 {
+          +                        let gain = if crate::mobile::look() == 2 {1.24} else {1.12};
+          +                        mat.update_var(index, |v| v.f_value = (original * gain).min(1.0));
+          +                    }
+          +                }
+                           if mat.vars[index].name == "ksSpecularEXP" && !(mat.vars[index].f_value >= 1.0) {
+                               mat.update_var(index, |v| v.f_value = 1.0);
+          @@ -198,5 +215,15 @@ impl Kn5Io {
+                               };
+                               let mesh = MeshData { vertices, indices, material, is_renderable: info.is_renderable, vb: None, ib: None, compiled_indices_count: 0, compiled_vertices_count: 0 };
+          -                    scene.mesh(&name, renderable, mesh)
+          +                    let id = scene.mesh(&name, renderable, mesh);
+          +                    if keep.is_some_and(|set| !set.contains(&name)) && info.is_renderable && info.vertex_count > 0 && info.index_count > 0 {
+          +                        scene.compile(graphics, id);
+          +                        if let crate::scene::NodeKind::Mesh(m) = &mut scene.nodes[id].kind {
+          +                            if m.vb.is_some() && m.ib.is_some() {
+          +                                m.vertices = Vec::new();
+          +                                m.indices = Vec::new();
+          +                            }
+          +                        }
+          +                    }
+          +                    id
+                           }
+                           (NodeClass::SkinnedMesh, Some(info)) => {
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/scene.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/scene.rs
+          index 99aabac..7fef483 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/scene.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/scene.rs
+          @@ -613,4 +613,9 @@ impl Scene {
+                   if let NodeKind::Mesh(mesh) = &mut node.kind {
+                       let renderable = node.renderable.as_mut().expect("a mesh is a renderable");
+          +            // This static mesh was already uploaded while reading the track.
+          +            if cfg!(target_os="ios") && mesh.compiled_indices_count > 0 && mesh.vertices.is_empty()
+          +                && mesh.indices.is_empty() && mesh.ib.is_some() && mesh.vb.is_some() {
+          +                return;
+          +            }
+                       if mesh.ib.is_some() || mesh.vb.is_some() {
+                           println!("WARNING: Mesh {name} is already compiled, recompiling");
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture.rs
+          index 6485a3c..5c24e74 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture.rs
+          @@ -379,5 +379,7 @@ impl ResourceStore {
+                       return Texture { kid: None, file_name: String::new() };
+                   }
+          +        crate::mobile::texture_name(name);
+                   let kid = self.add(KglTexture::from_file(kgl, path));
+          +        crate::mobile::texture_name("");
+                   let texture = Texture { kid, file_name: name.to_string() };
+                   self.by_name.insert(name.to_string(), texture.clone());
+          @@ -388,5 +390,7 @@ impl ResourceStore {
+               /// `getTexture` would have read it from disk.
+               pub fn add_file_texture(&mut self, kgl: &Kgl, name: &str, bytes: &[u8]) -> Texture {
+          +        crate::mobile::texture_name(name);
+                   let kid = self.add(KglTexture::from_file_bytes(kgl, bytes));
+          +        crate::mobile::texture_name("");
+                   let texture = Texture { kid, file_name: name.to_string() };
+                   self.by_name.insert(name.to_string(), texture.clone());
+          @@ -400,5 +404,7 @@ impl ResourceStore {
+                       return found.clone();
+                   }
+          +        crate::mobile::texture_name(name);
+                   let kid = self.add(KglTexture::from_memory(kgl, bytes));
+          +        crate::mobile::texture_name("");
+                   let texture = Texture { kid, file_name: name.to_string() };
+                   self.by_name.insert(name.to_string(), texture.clone());
+          diff --git a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture_fallback.rs b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture_fallback.rs
+          index 9c4ee30..47ef40e 100644
+          --- a/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture_fallback.rs
+          +++ b/third_party/rustyAC-src/rustyAC-master/crates/rustyac-render/src/texture_fallback.rs
+          @@ -84,8 +84,8 @@ fn downsample_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+               for y in 0..dh {
+                   let y0 = (y * sh / dh).min(sh - 1);
+          -        let y1 = ((y + 1) * sh / dh).min(sh - 1).max(y0 + 1);
+          +        let y1 = ((y + 1) * sh / dh).min(sh).max(y0 + 1);
+                   for x in 0..dw {
+                       let x0 = (x * sw / dw).min(sw - 1);
+          -            let x1 = ((x + 1) * sw / dw).min(sw - 1).max(x0 + 1);
+          +            let x1 = ((x + 1) * sw / dw).min(sw).max(x0 + 1);
+                       let mut sum = [0u32; 4];
+                       for py in y0..y1 {
+          @@ -118,4 +118,12 @@ fn bc_fallback_target(width: u32, height: u32) -> (u32, u32) {
+           /// R8G8B8A8 with a full mip chain, each level the 2x2 box average of the one above.
+           fn rgba_with_mips(kgl: &Kgl, width: u32, height: u32, rgba: Vec<u8>) -> Result<View, String> {
+          +    if cfg!(target_os="ios") && width > 0 && height > 0 && width <= 16384 && height <= 16384 {
+          +        let (w,h) = crate::mobile::target(width, height);
+          +        if (w,h) != (width,height) {
+          +            let reduced = downsample_rgba(&rgba,width,height,w,h);
+          +            drop(rgba);
+          +            return rgba_with_mips_format(kgl,w,h,reduced,DXGI_FORMAT_R8G8B8A8_UNORM);
+          +        }
+          +    }
+               rgba_with_mips_format(kgl, width, height, rgba, DXGI_FORMAT_R8G8B8A8_UNORM)
+           }
+          @@ -170,5 +178,5 @@ fn decode_bc(kind: u32, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>,
+                   p[0] = a;
+                   p[1] = b;
+          -        if c0 > c1 {
+          +        if kind != 1 || c0 > c1 {
+                       p[2] = [mix(a[0], b[0], 2, 1), mix(a[1], b[1], 2, 1), mix(a[2], b[2], 2, 1)];
+                       p[3] = [mix(a[0], b[0], 1, 2), mix(a[1], b[1], 1, 2), mix(a[2], b[2], 1, 2)];
+          @@ -193,6 +201,6 @@ fn decode_bc(kind: u32, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>,
+                           0 => a0,
+                           1 => a1,
+          -                2..=5 if a0 > a1 => (((6 - code) as u16 * a0 as u16 + (code - 2) as u16 * a1 as u16) / 4) as u8,
+          -                2..=5 => (((5 - code) as u16 * a0 as u16 + (code - 1) as u16 * a1 as u16) / 4) as u8,
+          +                2..=7 if a0 > a1 => (((8-code) as u16 * a0 as u16 + (code-1) as u16 * a1 as u16 + 3) / 7) as u8,
+          +                2..=5 => (((6-code) as u16 * a0 as u16 + (code-1) as u16 * a1 as u16 + 2) / 5) as u8,
+                           6 => 0,
+                           _ => 255,
+          @@ -206,6 +214,8 @@ fn decode_bc(kind: u32, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>,
+                       let off = (by * blocks_w + bx) * if kind == 2 || kind == 3 || kind == 5 { 16 } else { 8 };
+                       let block = &data[off..];
+          -            let pal = colors(match kind { 2 | 3 => &block[8..16], _ => &block[0..8] });
+          -            let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+          +            let rgb = if matches!(kind, 2 | 3) { &block[8..16] } else { &block[..8] };
+          +            let pal = colors(rgb);
+          +            let indices = u32::from_le_bytes([rgb[4], rgb[5], rgb[6], rgb[7]]);
+          +            let cutout = kind == 1 && u16::from_le_bytes([rgb[0],rgb[1]]) <= u16::from_le_bytes([rgb[2],rgb[3]]);
+                       let dxt3_alpha = |i: usize| -> u8 {
+                           let byte = block[i / 2];
+          @@ -215,4 +225,6 @@ fn decode_bc(kind: u32, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>,
+                       let (r4, g4) = if kind == 5 {
+                           (alpha8(&block[0..8]), alpha8(&block[8..16]))
+          +            } else if kind == 4 {
+          +                (alpha8(&block[..8]), [0u8; 16])
+                       } else {
+                           ([0u8; 16], [0u8; 16])
+          @@ -224,9 +236,12 @@ fn decode_bc(kind: u32, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>,
+                               let i = py * 4 + px;
+                               let rgba = match kind {
+          -                        4 => [r4[i], r4[i], r4[i], 255],
+          +                        4 => [r4[i], 0, 0, 255],
+                                   5 => [r4[i], g4[i], 0, 255],
+                                   _ => {
+                                       let c = pal[((indices >> (2 * i)) & 3) as usize];
+          -                            let alpha = match kind { 2 => dxt3_alpha(i), 3 => a5[i], _ => 255 };
+          +                            let alpha = match kind {
+          +                                1 if cutout && ((indices >> (2*i)) & 3) == 3 => 0,
+          +                                2 => dxt3_alpha(i), 3 => a5[i], _ => 255,
+          +                            };
+                                       [c[0], c[1], c[2], alpha]
+                                   }
+          @@ -241,34 +256,70 @@ fn decode_bc(kind: u32, width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>,
+           }
+
+          -/// Upload a compressed level as RGBA8 on adapters without BC support.
+          +// Borrow the smallest complete source mip that still covers the target.
+          +// A truncated chain is OK if an earlier complete level exists.
+          +fn source_mip(bytes: &[u8], width: u32, height: u32, levels: u32, block: u32,
+          +              tw: u32, th: u32) -> Result<(u32,u32,&[u8]),String> {
+          +    let (mut w, mut h, mut offset) = (width,height,0usize);
+          +    let mut best = None;
+          +    for _ in 0..levels.max(1) {
+          +        if w < tw || h < th { break; }
+          +        let size = w.div_ceil(4) as usize * h.div_ceil(4) as usize * block as usize;
+          +        let Some(slice) = bytes.get(offset..offset+size) else {break};
+          +        best = Some((w,h,slice));
+          +        offset += size;
+          +        if w == 1 && h == 1 { break; }
+          +        w = (w/2).max(1);
+          +        h = (h/2).max(1);
+          +    }
+          +    best.ok_or_else(|| "missing or short base DDS mip".to_owned())
+          +}
+          +
+          +// For an image with no suitable stored mip, use just one row of BC blocks
+          +// and one output row of accumulators. Every source texel contributes once.
+          +fn decode_sized(kind:u32, w:u32, h:u32, src:&[u8], tw:u32, th:u32) -> Result<Vec<u8>,String> {
+          +    if tw == 0 || th == 0 || tw > w || th > h { return Err("bad target size".into()); }
+          +    if (w,h)==(tw,th) {return decode_bc(kind,w,h,src);}
+          +    let pitch = w.div_ceil(4) as usize * if matches!(kind,2|3|5) {16} else {8};
+          +    let mut result = vec![0u8; tw as usize * th as usize * 4];
+          +    let mut sums = vec![[0u64;4];tw as usize];
+          +    let mut band = Vec::new();
+          +    for y in 0..th {
+          +        sums.fill([0;4]);
+          +        let (y0,y1) = (y*h/th,(y+1)*h/th);
+          +        for py in y0..y1 {
+          +            if py%4==0 {
+          +                let start = (py/4) as usize * pitch;
+          +                let bytes = src.get(start..start+pitch).ok_or("short DDS block row")?;
+          +                band = decode_bc(kind,w,(h-py).min(4),bytes)?;
+          +            }
+          +            for x in 0..tw {
+          +                let sum = &mut sums[x as usize];
+          +                for px in (x*w/tw)..((x+1)*w/tw) {
+          +                    let i = (((py%4)*w+px)*4) as usize;
+          +                    for ch in 0..4 { sum[ch] += band[i+ch] as u64; }
+          +                }
+          +            }
+          +        }
+          +        for x in 0..tw {
+          +            let count = (y1-y0) as u64 * (((x+1)*w/tw)-(x*w/tw)) as u64;
+          +            let i = ((y*tw+x)*4) as usize;
+          +            for ch in 0..4 { result[i+ch] = (sums[x as usize][ch]/count) as u8; }
+          +        }
+          +    }
+          +    Ok(result)
+          +}
+          +
+          +/// Upload a compressed level using the appropriate BC color and alpha tables.
+           fn upload_decompressed_bc(kgl: &Kgl, format: DXGI_FORMAT, width: u32, height: u32,
+          -                          levels: &[(Vec<u8>, u32)]) -> Result<View, String> {
+          +                          src: &[u8], levels:u32, block:u32) -> Result<View, String> {
+               let kind = match format.0 {
+          -        70..=72 => 1,
+          -        73..=76 => 2,
+          -        77..=79 | 94..=99 => 3, // BC7 handled as DXT5-shaped fallback only if reached
+          -        80..=81 => 4,
+          -        82..=84 => 5,
+          -        other => return Err(format!("no CPU decoder for compressed DXGI format {other}")),
+          +        70..=72 => 1, 73..=75 => 2, 76..=78 => 3, 79..=80 => 4, 82..=83 => 5,
+          +        other => return Err(format!("unsupported signed BC or BC6/7 format {other}")),
+               };
+          -    if format.0 >= 94 {
+          -        return Err(format!("no CPU decoder for DXGI format {} (BC6/BC7)", format.0));
+          -    }
+               let srgb = matches!(format.0, 72 | 75 | 78);
+          -    let (data, _) = &levels[0];
+          -    let rgba = decode_bc(kind, width, height, data)?;
+          -
+          -    // Keep a hard memory budget. Decode only level 0 and rebuild the mip chain
+          -    // after downscaling: a 4096x4096 AC texture as RGBA8 alone is 64 MiB and
+          -    // imola has 110 such textures — that is what hit the Jetsam limit.
+          -    let (tw, th) = bc_fallback_target(width, height);
+          -    if tw != width || th != height {
+          -        println!("BC texture fallback: downscaled {width}x{height} -> {tw}x{th} (iOS memory budget)");
+          -    }
+          -    let rgba = if tw != width || th != height {
+          -        downsample_rgba(&rgba, width, height, tw, th)
+          -    } else {
+          -        rgba
+          -    };
+          +    let (tw, th) = if cfg!(target_os="ios") {crate::mobile::target(width,height)}
+          +                   else {bc_fallback_target(width,height)};
+          +    let (w,h,bytes) = source_mip(src,width,height,levels,block,tw,th)?;
+          +    let rgba = decode_sized(kind,w,h,bytes,tw,th)?;
+               let target = if srgb { DXGI_FORMAT(29) } else { DXGI_FORMAT_R8G8B8A8_UNORM };
+               rgba_with_mips_format(kgl, tw, th, rgba, target)
+          @@ -316,5 +367,13 @@ fn dds(kgl: &Kgl, bytes: &[u8]) -> Result<View, String> {
+                   None
+               };
+          +    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+          +        return Err("invalid or oversized DDS dimensions".into());
+          +    }
+               if let Some((format, block_bytes)) = block_format {
+          +        #[cfg(feature = "backend-wgpu")]
+          +        if !kgl.features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+          +            crate::texture::note_texture_cpu_decoded();
+          +            return upload_decompressed_bc(kgl, format, width, height, &bytes[data..], mip_count, block_bytes);
+          +        }
+                   let mut levels = Vec::new();
+                   let (mut w, mut h) = (width, height);
+          @@ -336,16 +395,4 @@ fn dds(kgl: &Kgl, bytes: &[u8]) -> Result<View, String> {
+                       return Err("dds file without pixel data".into());
+                   }
+          -        // Metal on iOS has no TEXTURE_COMPRESSION_BC. Uploading a BC texture
+          -        // there used to fail and KglTexture silently became empty, which is
+          -        // why the road/trees were black or missing. Decode the original AC
+          -        // texels on the CPU instead of dropping the texture.
+          -        #[cfg(feature = "backend-wgpu")]
+          -        {
+          -            let compressed = matches!(format.0, 70..=72 | 73..=76 | 77..=84 | 94..=99);
+          -            if compressed && !kgl.features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+          -                crate::texture::note_texture_cpu_decoded();
+          -                return upload_decompressed_bc(kgl, format, width, height, &levels);
+          -            }
+          -        }
+                   return upload(kgl, width, height, format, &levels);
+               }
+          AC_VISUALS_EOF
+
+      - name: Write audio patch 1 of 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > audio.patch <<'AC_SOUND_EOF'
+          diff --git a/ios/ACMotor.h b/ios/ACMotor.h
+          new file mode 100644
+          index 0000000..4a7815b
+          --- /dev/null
+          +++ b/ios/ACMotor.h
+          @@ -0,0 +1,236 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +#ifndef AC_MOTOR_H
+          +#define AC_MOTOR_H
+          +/* Original procedural vehicle audio, stereo, 48 kHz. One instance per source.
+          + * The host tests and the AVAudioSourceNode render exactly this implementation.
+          + * No samples, synchronization, allocation, logging or file access in the DSP.
+          + */
+          +#include <stdint.h>
+          +#include <stddef.h>
+          +#include <string.h>
+          +#include <math.h>
+          +
+          +enum { AC_FOLLOW, AC_INTERIOR, AC_EXTERIOR, AC_CLASSIC };
+          +enum { AC_SAMPLE_RATE = 48000, AC_RING = 2048 };
+          +
+          +typedef struct {
+          +    float rpm, gas, brake, speed, gear, limit, slip, boost;
+          +    float master, engine, effects;
+          +    int muted, cylinders, perspective, inside;
+          +} ACDriveSound;
+          +
+          +typedef struct { float b, a, c, x1, x2, y1, y2; } ACBand;
+          +typedef struct {
+          +    float wave[AC_RING], manifold[64];
+          +    float tail, pulse, carry, body, cabin, wind, road, air, dc, outlet;
+          +    ACBand bass, bark, metal, hiss, scrub, squeal;
+          +} ACExhaust;
+          +typedef struct {
+          +    ACExhaust side[2];
+          +    uint32_t noise, pos;
+          +    int cylinders, fired, gear, shifting, liftLock, ready;
+          +    float rpm, gas, brake, speed, skid, boost, cabin, master, engine, effects;
+          +    float turn, cycleGain, cut, kick, dump, rasp, drift, gearPhase, clutch;
+          +    double phase1, phase2;
+          +} ACMotor;
+          +
+          +static inline float acSafe(float x, float lo, float hi) {
+          +    if (!isfinite(x)) return lo;
+          +    return x < lo ? lo : (x > hi ? hi : x);
+          +}
+          +static inline float ac01(float x) { return acSafe(x, 0.f, 1.f); }
+          +static inline float acRand(ACMotor *m) {
+          +    m->noise = 1664525u * m->noise + 1013904223u;
+          +    return ((float)(m->noise >> 8) / 8388608.f) - 1.f;
+          +}
+          +static inline float acFollow(float *v, float x, float k) {
+          +    *v += k * (x - *v);
+          +    return *v;
+          +}
+          +static inline float acLimit(float x) { return x / (1.f + fabsf(x)); }
+          +static inline ACBand acBand(float hz, float q) {
+          +    float w = hz * (6.28318530718f / AC_SAMPLE_RATE);
+          +    float p = sinf(w) * (0.5f/q), inv = 1.f/(1.f+p);
+          +    ACBand b = {p*inv, 2.f*cosf(w)*inv, (p-1.f)*inv, 0,0,0,0};
+          +    return b;
+          +}
+          +static inline float acRes(ACBand *b, float x) {
+          +    float y = b->b*(x-b->x2) + b->a*b->y1 + b->c*b->y2;
+          +    b->x2=b->x1; b->x1=x; b->y2=b->y1; b->y1=y;
+          +    return y;
+          +}
+          +static inline void acMotorReset(ACMotor *m, int cylinders) {
+          +    memset(m, 0, sizeof(*m));
+          +    m->noise=0x13572468u;
+          +    switch(cylinders) {
+          +        case 4: case 5: case 6: case 8: case 10: case 12: m->cylinders=cylinders; break;
+          +        default: m->cylinders=4;
+          +    }
+          +    float timbre = m->cylinders == 8 ? .83f : .92f + .028f*m->cylinders;
+          +    for (int i=0; i<2; ++i) {
+          +        ACExhaust *e=&m->side[i];
+          +        float k=timbre*(i ? 1.027f : .973f);
+          +        e->bass=acBand(126.f*k, 1.18f);
+          +        e->bark=acBand(385.f*k, 1.52f);
+          +        e->metal=acBand(1190.f*k, 1.7f);
+          +        e->hiss=acBand(2850.f*k, 1.35f);
+          +        e->scrub=acBand(835.f+34.f*i, 3.3f);
+          +        e->squeal=acBand(1260.f-23.f*i, 10.f);
+          +    }
+          +}
+          +/* The original two-oscillator mix, retained for comparison. */
+          +static inline void acClassic(ACMotor *m, ACDriveSound d, float *l, float *r, size_t n) {
+          +    const double tau=6.283185307179586;
+          +    double step=tau*(double)acSafe(d.rpm,0,9000)/(30.0*AC_SAMPLE_RATE);
+          +    float gain=d.rpm>50 ? .10f+.36f*d.gas+acSafe(d.rpm,0,9000)*.00002f : 0;
+          +    float air=acSafe(d.speed,0,340)*(.16f/340.f)+d.brake*.07f;
+          +    for(size_t i=0;i<n;++i) {
+          +        m->phase1+=step; m->phase2+=2.02*step;
+          +        if(m->phase1>=tau) m->phase1-=tau;
+          +        if(m->phase2>=tau) m->phase2-=tau;
+          +        float tone=(float)(.75*sin(m->phase1)+.25*sin(m->phase2));
+          +        l[i]=r[i]=acLimit(d.master*(d.engine*tone*gain+d.effects*air*acRand(m)));
+          +    }
+          +}
+          +/* One ignition every 720 / cylinders degrees. Uneven firing between the two
+          + * exhaust banks of the cross-plane V8 gives it a different rhythm at equal RPM.
+          + * Place the pulse between samples to keep timing continuous at high RPM. */
+          +static inline void acFire(ACMotor *m, float late, float load, float revs) {
+          +    static const int bank[8]={0,1,0,0,1,0,1,1};
+          +    static const float trim[12]={1.05f,.94f,1.f,.98f,1.04f,.91f,1.f,1.03f,.96f,1.f,.98f,1.01f};
+          +    int j=m->fired, side=m->cylinders==8 ? bank[j] : j%2;
+          +    float scatter=acRand(m);
+          +    m->cycleGain=trim[j]*(1.f+scatter*(.034f+.042f*(1.f-load)));
+          +    float amplitude=m->cycleGain*(.49f+load*.72f+.18f*revs)*(1.f-.85f*m->cut);
+          +    if (revs>=.998f && load>.80f && (j%3==0)) amplitude*=.23f;
+          +    for(int k=0;k<2;k++) {
+          +        ACExhaust *e=&m->side[k];
+          +        float a=amplitude*(k==side ? 1.f : (m->cylinders<6 ? .63f : .16f));
+          +        e->pulse+=a*(1.f-late);
+          +        e->carry=a*late;
+          +    }
+          +    m->fired=(j+1)%m->cylinders;
+          +}
+          +
+          +static inline int acMotorRender(ACMotor *m, ACDriveSound d, float *l, float *r, size_t n) {
+          +    d.master=ac01(d.master); d.engine=ac01(d.engine); d.effects=ac01(d.effects);
+          +    d.rpm=acSafe(d.rpm,0,22000); d.limit=acSafe(d.limit,0,22000);
+          +    if (d.limit<1000) d.limit=8000;
+          +    d.gas=ac01(d.gas); d.brake=ac01(d.brake); d.speed=acSafe(fabsf(d.speed),0,500);
+          +    d.gear=acSafe(d.gear,0,20); d.slip=acSafe(d.slip,0,10); d.boost=acSafe(d.boost,0,3);
+          +    if (d.muted || d.master==0 || (d.engine==0 && d.effects==0) ||
+          +            (d.rpm<1.f && d.speed<.1f)) {
+          +        memset(l,0,n*sizeof(float)); memset(r,0,n*sizeof(float));
+          +        m->master=0; m->ready=0;
+          +        return 1;
+          +    }
+          +    if(!m->ready || m->cylinders!=d.cylinders) {
+          +        acMotorReset(m, d.cylinders);
+          +        m->gear=(int)d.gear; m->rpm=d.rpm; m->gas=d.gas; m->ready=1;
+          +        m->cabin=(float)(d.perspective==AC_INTERIOR || (d.perspective==AC_FOLLOW && d.inside));
+          +    }
+          +    if(d.perspective==AC_CLASSIC) { acClassic(m,d,l,r,n); return 0; }
+          +    float in=(float)(d.perspective==AC_INTERIOR || (d.perspective==AC_FOLLOW && d.inside));
+          +    float scrub=ac01((d.slip-.70f)*1.25f)*ac01((d.speed-3.f)*.08f);
+          +    /* Neutral is 1. Remember the previously engaged gear across a shift. */
+          +    if ((int)d.gear!=1 && (int)d.gear!=m->gear) {
+          +        if (m->gear!=1 && d.speed>4.f && m->shifting==0) {
+          +            m->shifting=5600; m->kick=.65f+.35f*m->gas; m->dump=.52f*m->boost;
+          +        }
+          +        m->gear=(int)d.gear;
+          +    }
+          +    if(m->gas-d.gas>.31f && !m->liftLock && m->rpm>d.limit*.43f) {
+          +        m->liftLock=12000;
+          +        m->dump=acSafe(m->boost,0,1.4f);
+          +        m->rasp=.4f+.5f*m->gas;
+          +    }
+          +    float scale=(float)m->cylinders/(120.f*AC_SAMPLE_RATE);
+          +    float track=ac01(d.speed/230.f);
+          +    float inv=1.f/d.limit;
+          +    unsigned pipe=(m->cylinders==8 ? 197u : (m->cylinders>=10 ? 122u : 159u));
+          +    for (size_t i=0;i<n;i++) {
+          +        float rpm=acFollow(&m->rpm,d.rpm,.0016f);
+          +        float gas=acFollow(&m->gas,d.gas,.0011f);
+          +        float rev=ac01(rpm*inv);
+          +        float speed=acFollow(&m->speed,track,.00092f);
+          +        float brake=acFollow(&m->brake,d.brake,.001f);
+          +        float skid=acFollow(&m->skid,scrub,.0008f);
+          +        float boost=acFollow(&m->boost,ac01(d.boost),.0007f);
+          +        float cabin=acFollow(&m->cabin,in,.00032f);
+          +        float gain=acFollow(&m->master,d.master,.0022f);
+          +        float engine=acFollow(&m->engine,d.engine,.002f);
+          +        float effects=acFollow(&m->effects,d.effects,.002f);
+          +        float a=acRand(m), b=acRand(m);
+          +        acFollow(&m->drift,a,.002f);
+          +        float step=rpm*scale*(1.f+m->drift*(.012f+.31f*(1.f-rev)*(1.f-gas)));
+          +        m->turn+=step;
+          +        if(m->turn>=1.f) {
+          +            m->turn-=1.f;
+          +            acFire(m,ac01(m->turn/step),gas,rev);
+          +        }
+          +        acFollow(&m->cut,m->shifting>3330 ? 1.f : 0.f,.0042f);
+          +        if(m->shifting>0) m->shifting--;
+          +        if(m->liftLock>0) m->liftLock--;
+          +        m->kick*=.99915f; m->dump*=.99984f; m->rasp*=.99972f;
+          +        float bump=acFollow(&m->clutch,a,.013f)*m->kick;
+          +        /* Vary the gearbox whine with road speed. */
+          +        m->gearPhase+=(65.f+1980.f*speed)/AC_SAMPLE_RATE;
+          +        if(m->gearPhase>=1.f) m->gearPhase-=1.f;
+          +        float t=2.f*m->gearPhase-1.f;
+          +        float whine=4.f*t*(1.f-fabsf(t))*speed*(.014f+.011f*gas)*((int)d.gear==1?0.f:1.f);
+          +        unsigned p=m->pos & (AC_RING-1);
+          +        float exhaust[2], roadMix[2];
+          +        for(unsigned k=0;k<2;k++) {
+          +            ACExhaust *e=&m->side[k];
+          +            float z=k ? b:a;
+          +            float other=k ? a:b;
+          +            float pulse=e->pulse;
+          +            e->pulse=pulse*.958f+e->carry; e->carry=0;
+          +            /* Short combustion front, expansion tail and exhaust pipe.
+          +             * Noise follows the pressure, it never plays as a flat hiss. */
+          +            float tail=acFollow(&e->tail,pulse,.016f);
+          +            float pressure=(pulse-.79f*tail)*(1.f+z*(.18f+.54f*gas));
+          +            /* The second bank travels a longer path to the collector. */
+          +            e->manifold[p&63]=pressure;
+          +            unsigned offset=m->cylinders==8 ? 39u : (m->cylinders>=10 ? 22u : 14u);
+          +            if (k) pressure=e->manifold[(p-offset)&63];
+          +            float returnWave=e->wave[(p-pipe-k*13u)&(AC_RING-1)];
+          +            float pipeOut=acFollow(&e->outlet,returnWave,.28f);
+          +            e->wave[p]=pressure+.38f*pipeOut;
+          +            float pipeIn=pressure+.46f*pipeOut;
+          +            float bass=acRes(&e->bass,pipeIn);
+          +            float bark=acRes(&e->bark,pipeIn);
+          +            float metal=acRes(&e->metal,pressure+(.075f*rev*gas+.26f*m->rasp)*z);
+          +            float intake=acRes(&e->hiss,z);
+          +            float growl=3.85f*bass+(1.10f+.38f*gas)*bark+(.42f+.54f*rev*gas)*metal;
+          +            float close=acLimit(growl*1.67f)*(.55f+.50f*gas+.15f*rev);
+          +            float body=acFollow(&e->body,close,.46f);
+          +            float muffled=acFollow(&e->cabin,body,.128f);
+          +            float turbo=intake*(.11f*boost*gas+.32f*m->dump);
+          +            float motor=body+cabin*(.89f*muffled-.94f*body)+turbo+(1.f+cabin)*whine;
+          +            motor*=ac01((rpm-60.f)/320.f);
+          +            motor+=bump*1.18f;
+          +            /* A short, low-level stereo reflection from the far bank. */
+          +            motor+=m->side[1-k].wave[(p-683u-113u*k)&(AC_RING-1)]*(.09f-.05f*cabin);
+          +            float road=acFollow(&e->road,z+.34f*other,.046f);
+          +            float wind=acFollow(&e->wind,z,.012f);
+          +            float surface=acFollow(&e->air,z,.19f);
+          +            float roll=speed*(.24f*road+.42f*speed*wind+.046f*surface)*(1.f-.24f*cabin);
+          +            float rubber=acRes(&e->scrub,z)+1.4f*acRes(&e->squeal,z);
+          +            float tyre=skid*(.62f*rubber+.14f*surface)+.08f*brake*speed*surface;
+          +            exhaust[k]=motor;
+          +            roadMix[k]=roll+tyre*(1.f-.26f*cabin);
+          +        }
+          +        for(unsigned k=0;k<2;k++) {
+          +            ACExhaust *e=&m->side[k];
+          +            float direct=.73f-.08f*cabin;
+          +            float blend=direct*exhaust[k]+(1.f-direct)*exhaust[1-k];
+          +            float mix=engine*blend+effects*roadMix[k];
+          +            float hp=mix-acFollow(&e->dc,mix,.0031f);
+          +            (k ? r:l)[i]=acLimit(hp*gain);
+          +        }
+          +        m->pos++;
+          +    }
+          +    return 0;
+          +}
+          +#endif
+          diff --git a/ios/AppDelegate.m b/ios/AppDelegate.m
+          index 960055b..2841c1b 100644
+          --- a/ios/AppDelegate.m
+          +++ b/ios/AppDelegate.m
+          @@ -117,8 +117,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+               ac_ios_audio_suspend();
+           }
+           
+          -- (void)applicationDidBecomeActive:(UIApplication *)application {
+          -    ac_ios_audio_resume();
+          -}
+          +// GameViewController resumes audio on activation only during a drive.
+           
+           @end
+          diff --git a/ios/GameViewController.m b/ios/GameViewController.m
+          index 8f5e1f7..0e638b8 100644
+          --- a/ios/GameViewController.m
+          +++ b/ios/GameViewController.m
+          @@ -264,6 +264,9 @@
+           @property (nonatomic, strong) ACButton *autoShiftButton;
+           @property (nonatomic, strong) ACButton *pedalLayoutButton;
+           @property (nonatomic, strong) ACButton *muteButton;
+          +@property (nonatomic, strong) UISegmentedControl *motorChoice;
+          +@property (nonatomic, strong) UISegmentedControl *soundView;
+          +@property (nonatomic, strong) NSArray<UILabel *> *soundLabels;
+           @property (nonatomic, strong) UISlider *masterSlider;
+           @property (nonatomic, strong) UISlider *engineSlider;
+           @property (nonatomic, strong) UISlider *effectsSlider;
+          @@ -529,6 +532,33 @@
+               self.muteButton = [[ACButton alloc] initWithTitle:@"AUDIO: ON" accent:NO];
+               [self.muteButton addTarget:self action:@selector(toggleMute) forControlEvents:UIControlEventTouchUpInside];
+           
+          +    self.motorChoice = [[UISegmentedControl alloc] initWithItems:
+          +        @[@"Auto", @"4 cyl", @"5 cyl", @"6 cyl", @"V8", @"V10", @"V12"]];
+          +    self.soundView = [[UISegmentedControl alloc] initWithItems:
+          +        @[@"Camera", @"Cockpit", @"Outside", @"Classic"]];
+          +    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+          +    for (UISegmentedControl *control in @[self.motorChoice, self.soundView]) {
+          +        control.selectedSegmentTintColor = [UIColor colorWithRed:.73 green:.12 blue:.10 alpha:1];
+          +        [control setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor,
+          +            NSFontAttributeName:[UIFont boldSystemFontOfSize:12]} forState:UIControlStateNormal];
+          +        [control setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor}
+          +                              forState:UIControlStateSelected];
+          +        NSString *key = control == self.motorChoice ? @"ACMotorCyl" : @"ACMotorView";
+          +        NSInteger saved = [defaults integerForKey:key];
+          +        control.selectedSegmentIndex = saved >= 0 && saved < (NSInteger)control.numberOfSegments ? saved : 0;
+          +        [control addTarget:self action:@selector(motorChanged:) forControlEvents:UIControlEventValueChanged];
+          +        [self.settingsScroll addSubview:control];
+          +    }
+          +    NSMutableArray<UILabel *> *audioLabels = [NSMutableArray array];
+          +    for (NSString *text in @[@"Engine sound", @"Sound perspective", @"Master", @"Engine", @"Road & tyres"]) {
+          +        UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+          +        label.text = text;
+          +        label.textColor = UIColor.whiteColor;
+          +        label.font = [UIFont boldSystemFontOfSize:13];
+          +        [self.settingsScroll addSubview:label];
+          +        [audioLabels addObject:label];
+          +    }
+          +    self.soundLabels = audioLabels;
+               self.masterSlider = [self makeSlider:@selector(volumeChanged:)];
+               self.engineSlider = [self makeSlider:@selector(volumeChanged:)];
+               self.effectsSlider = [self makeSlider:@selector(volumeChanged:)];
+          @@ -766,9 +796,16 @@
+                       self.gameModeButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+                       self.unitsButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+                   } else if ([label.text isEqualToString:@"AUDIO"]) {
+          -            self.masterSlider.frame = CGRectMake(sx, y, sw, 26); y += 34;
+          AC_SOUND_EOF
+
+      - name: Write audio patch 2 of 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> audio.patch <<'AC_SOUND_EOF'
+          -            self.engineSlider.frame = CGRectMake(sx, y, sw, 26); y += 34;
+          -            self.effectsSlider.frame = CGRectMake(sx, y, sw, 26); y += 34;
+          +            self.soundLabels[0].frame = CGRectMake(sx,y,sw,19); y+=23;
+          +            self.motorChoice.frame = CGRectMake(sx,y,sw,36); y+=44;
+          +            self.soundLabels[1].frame = CGRectMake(sx,y,sw,19); y+=23;
+          +            self.soundView.frame = CGRectMake(sx,y,sw,36); y+=46;
+          +            NSArray<UISlider *> *sliders = @[self.masterSlider,self.engineSlider,self.effectsSlider];
+          +            for (NSUInteger i=0; i<3; i++) {
+          +                self.soundLabels[i+2].frame = CGRectMake(sx,y,100,32);
+          +                sliders[i].frame = CGRectMake(sx+105,y,MAX(1,sw-105),32);
+          +                y+=38;
+          +            }
+                       self.muteButton.frame = CGRectMake(sx, y, sw, 34); y += 40;
+                   } else if ([label.text isEqualToString:@"CONTROLS"]) {
+           
+          @@ -910,6 +947,7 @@
+               [self.gearboxButton setTitle:(self.settings.autoShifter ? @"AUTO" : @"MANUAL") forState:UIControlStateNormal];
+               [self.pedalLayoutButton setTitle:(self.settings.pedalLayout ? @"PEDALS: COMPACT" : @"PEDALS: DEFAULT") forState:UIControlStateNormal];
+               [self.muteButton setTitle:(self.settings.muted ? @"AUDIO: OFF" : @"AUDIO: ON") forState:UIControlStateNormal];
+          +    [self refreshMotorLabel];
+               self.masterSlider.value = self.settings.masterVolume;
+               self.engineSlider.value = self.settings.engineVolume;
+               self.effectsSlider.value = self.settings.effectsVolume;
+          @@ -952,6 +990,50 @@
+               ac_ios_audio_set_mute(self.settings.muted ? 1 : 0);
+               [self.settings save]; [self applySettingsToUI];
+           }
+          +- (void)motorChanged:(UISegmentedControl *)sender {
+          +    NSString *key = sender == self.motorChoice ? @"ACMotorCyl" : @"ACMotorView";
+          +    [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegmentIndex forKey:key];
+          +    [self refreshMotorLabel];
+          +}
+          +
+          +// Folder names are hints only. Mods with arbitrary names can be overridden.
+          +- (int)motorCylinders {
+          +    static const int counts[] = {0,4,5,6,8,10,12};
+          +    NSInteger selection = self.motorChoice.selectedSegmentIndex;
+          +    if (selection > 0 && selection < 7) return counts[selection];
+          +    NSString *name = self.settings.selectedCar.lowercaseString ?: @"";
+          +    NSArray<NSArray *> *rules = @[
+          +        @[@12,@"laferrari",@"ferrari_fxx",@"ferrari_599",@"ferrari_812",@"ferrari_250_gto",
+          +          @"ferrari_f12",@"aventador",@"countach",@"miura",@"pagani",@"mc12",@"zonda",@"mclaren_f1"],
+          +        @[@10,@"huracan",@"gallardo",@"audi_r8_lms",@"audi_r8_v10",@"viper",@"carrera_gt",@"bmw_m5_e60"],
+          +        @[@5,@"audi_sport_quattro",@"audi_quattro",@"audi_tt_rs",@"audi_ttrs",@"audi_rs3"],
+          +        @[@4,@"bmw_m3_e30",@"bmw_m3_dtm",@"porsche_919",@"porsche_718_boxster",@"porsche_718_cayman_s",
+          +          @"abarth",@"ae86",@"elise",@"mx5",@"gt86",@"brz",@"civic",@"alfa_romeo_4c"],
+          +        @[@8,@"bmw_m3_e92",@"bmw_m3_gt2",@"bmw_z4_gt3",@"bmw_m6",@"bmw_m8",@"ford_gt40",
+          +          @"mustang",@"v8",@"corvette",@"camaro",@"shelby_cobra",@"mercedes_sls",@"mercedes_amg_gt",
+          +          @"mercedes_c9",@"ferrari_458",@"ferrari_488",@"ferrari_f40",
+          +          @"mclaren_mp4",@"mclaren_650",@"mclaren_720",@"mclaren_p1",@"lotus_49",@"lotus_72",
+          +          @"porsche_918",@"porsche_908",@"porsche_rs_spyder",@"audi_r8_v8"],
+          +        @[@6,@"porsche_911",@"porsche_993",@"porsche_997",@"porsche_935",@"porsche_991",@"porsche_992",@"porsche_962",@"porsche_718_cayman_gt4",@"porsche_cayman",@"porsche_boxster",
+          +          @"nissan_370z",@"nissan_gtr",@"nissan_gt_r",@"skyline",@"supra",@"bmw_m3_e46",@"bmw_m3_e36",@"bmw_m3_f80",
+          +          @"bmw_m4",@"bmw_m235",@"bmw_1m",@"bmw_z4",@"exige_s_v6",@"evora",@"lotus_98t",@"ferrari_sf15t",
+          +          @"ferrari_296",@"acura_nsx",@"honda_nsx",@"alfa_romeo_giulia"]
+          +    ];
+          +    for (NSArray *row in rules) {
+          +        for (NSUInteger i=1; i<row.count; ++i)
+          +            if ([name containsString:row[i]]) return [row[0] intValue];
+          +    }
+          +    return 4;
+          +}
+          +
+          +- (void)refreshMotorLabel {
+          +    self.motorChoice.enabled = self.soundView.selectedSegmentIndex != 3;
+          +    self.soundLabels[0].text = !self.motorChoice.enabled ? @"Engine sound · Classic uses the original tone" :
+          +        (self.motorChoice.selectedSegmentIndex == 0 ?
+          +            [NSString stringWithFormat:@"Engine sound · Auto estimate %d cyl", [self motorCylinders]]
+          +            : @"Engine sound · Manual override");
+          +}
+          +
+           - (void)volumeChanged:(UISlider *)sender {
+               self.settings.masterVolume = self.masterSlider.value;
+               self.settings.engineVolume = self.engineSlider.value;
+          @@ -1105,6 +1187,7 @@
+               NSLog(@"[RENDERER] Driver asset load result: OK — real AC scene initialized");
+               self.renderReady = YES;
+           
+          +    ac_ios_audio_prepare([self motorCylinders], (int)self.soundView.selectedSegmentIndex);
+               char audioErr[256] = {0};
+               if (ac_ios_audio_init(audioErr, sizeof(audioErr)) == 0) {
+                   ac_ios_audio_resume();
+          @@ -1265,6 +1348,7 @@
+               ac_pal_bridge_snapshot(s);
+               _acKeyboardKph = s[0];
+               ac_ios_audio_set_state(s[1], s[3], s[4], s[0], s[2]);
+          +    ac_ios_audio_telemetry(s[14], s[15], s[8], ac_audio_inside());
+           
+               if (self.driving && (self.settings.gameMode == 1 || self.settings.gameMode == 2)) {
+                   ACIosLapState lap = {0};
+          diff --git a/ios/Info.plist b/ios/Info.plist
+          index 7bd5a54..58d4082 100644
+          --- a/ios/Info.plist
+          +++ b/ios/Info.plist
+          @@ -15,9 +15,9 @@
+           	<key>CFBundlePackageType</key>
+           	<string>APPL</string>
+           	<key>CFBundleShortVersionString</key>
+          -	<string>0.1.0</string>
+          +	<string>0.2.0</string>
+           	<key>CFBundleVersion</key>
+          -	<string>1</string>
+          +	<string>2</string>
+           	<key>LSRequiresIPhoneOS</key>
+           	<true/>
+           	<key>UILaunchScreen</key>
+          diff --git a/ios/ios_bridge.h b/ios/ios_bridge.h
+          index db07ccb..35677bd 100644
+          --- a/ios/ios_bridge.h
+          +++ b/ios/ios_bridge.h
+          @@ -40,9 +40,11 @@ int  ac_ios_audio_set(float rpm, float load);
+           void ac_ios_audio_suspend(void);
+           void ac_ios_audio_resume(void);
+           
+          -/* Diagnostic gameplay audio. This is a SYNTHESIZED engine/road sound driven by
+          - * real GameSim telemetry — NOT playback of original AC FMOD banks (no FMOD iOS
+          - * SDK is available). Kept strictly separate from any original asset playback. */
+          +/* AC Visuals audio. The main thread publishes simulation data only.
+          + * Audio thread reads atomics and never locks the simulation or renderer. */
+          +void ac_ios_audio_prepare(int cylinders, int perspective);
+          +void ac_ios_audio_telemetry(float slip, float boost, float limit, int inside);
+          +int  ac_audio_inside(void);
+           int  ac_ios_audio_init(char *err, size_t cap);
+           void ac_ios_audio_shutdown(void);
+           void ac_ios_audio_set_state(float rpm, float throttle, float brake, float speed, float gear);
+          diff --git a/ios/ios_bridge.m b/ios/ios_bridge.m
+          index 85a36e7..25809cb 100644
+          --- a/ios/ios_bridge.m
+          +++ b/ios/ios_bridge.m
+          @@ -3,6 +3,7 @@
+           #include <string.h>
+           #include <math.h>
+           #include <stdatomic.h>
+          +#include "ACMotor.h"
+           #import <Foundation/Foundation.h>
+           #import <AVFoundation/AVFoundation.h>
+           #import <AudioToolbox/AudioToolbox.h>
+          @@ -46,17 +47,12 @@ int ac_ios_input_state(ACIosInputState *out) {
+               return 0;
+           }
+           
+          -#pragma mark - Diagnostic synthesized audio
+          +#pragma mark - Stereo procedural vehicle audio
+           
+          -/*
+          - * The user's AC install contains per-car FMOD .bank files, but no FMOD iOS SDK
+          - * is available in this project. We therefore do NOT claim original AC audio.
+          - * This is an explicitly diagnostic synthesizer: a small AVAudioSourceNode whose
+          - * render callback reads atomically published REAL GameSim telemetry (rpm,
+          - * throttle, brake, speed, gear) and produces engine + road/wind sound. No file
+          - * I/O, no allocation and no locks in the real-time callback.
+          - */
+           typedef struct {
+          +    _Atomic float slip, boost, limit;
+          +    _Atomic int inside, cylinders, perspective;
+          +    _Atomic unsigned generation;
+               _Atomic float rpm;
+               _Atomic float throttle;
+               _Atomic float brake;
+          @@ -74,10 +70,23 @@ typedef struct {
+           static AcAudioState gAudio;
+           static AVAudioEngine *gAudioEngine = nil;
+           static AVAudioSourceNode *gAudioSource = nil;
+          -static double gAudioRate = 48000.0;
+          -static double gEnginePhase = 0.0;
+          -static double gHarmonicPhase = 0.0;
+          -static uint32_t gNoiseLcg = 0x13572468u;
+          +static BOOL gAudioRequested = NO;
+          +
+          +void ac_ios_audio_telemetry(float slip, float boost, float limit, int inside) {
+          +    atomic_store(&gAudio.slip, slip);
+          +    atomic_store(&gAudio.boost, boost);
+          +    atomic_store(&gAudio.limit, limit);
+          +    atomic_store(&gAudio.inside, inside);
+          +}
+          +
+          +void ac_ios_audio_prepare(int cylinders, int perspective) {
+          +    ac_ios_audio_set_state(0, 0, 0, 0, 1);
+          +    ac_ios_audio_telemetry(0, 0, 0, ac_audio_inside());
+          +    atomic_store(&gAudio.cylinders, cylinders);
+          +    atomic_store(&gAudio.perspective, perspective);
+          +    atomic_fetch_add(&gAudio.generation, 1u);
+          +}
+          +
+           static BOOL gAudioObserversInstalled = NO;
+           
+           static inline float aclampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+          @@ -91,7 +100,7 @@ static void ac_audio_interruption(NSNotification *note) {
+                   NSLog(@"ac_ios_audio: interruption began — engine paused");
+               } else {
+                   NSNumber *options = info[AVAudioSessionInterruptionOptionKey];
+          -        if (options.unsignedIntegerValue & AVAudioSessionInterruptionOptionShouldResume) {
+          +        if (gAudioRequested && gAudioEngine && (options.unsignedIntegerValue & AVAudioSessionInterruptionOptionShouldResume)) {
+                       NSError *e = nil;
+                       [gAudioEngine startAndReturnError:&e];
+                       atomic_store(&gAudio.running, e == nil);
+          @@ -141,44 +150,40 @@ int ac_ios_audio_init(char *err, size_t cap) {
+               }
+           
+               AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+          -                                                            sampleRate:48000.0
+          -                                                              channels:1
+          -                                                           interleaved:NO];
+          -    gAudioRate = format.sampleRate;
+          -    AVAudioSourceNode *source = [[AVAudioSourceNode alloc] initWithRenderBlock:
+          +                                                            sampleRate:AC_SAMPLE_RATE
+          +                                                              channels:2 interleaved:NO];
+          +    // ARC moves this state into the block storage once, when the node is made.
+          +    __block ACMotor motor = {0};
+          +    __block unsigned generation = 0;
+          +    AVAudioSourceNode *source = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:
+                   ^OSStatus(BOOL *isSilence, const AudioTimeStamp *timestamp,
+                             AVAudioFrameCount frameCount, AudioBufferList *outputData) {
+                   (void)timestamp;
+          -        float *out = (float *)outputData->mBuffers[0].mData;
+          -        if (!out) return noErr;
+          -        float rpm = aclampf(atomic_load(&gAudio.rpm), 0.0f, 9000.0f);
+          -        float throttle = aclampf(atomic_load(&gAudio.throttle), 0.0f, 1.0f);
+          -        float brake = aclampf(atomic_load(&gAudio.brake), 0.0f, 1.0f);
+          -        float speed = aclampf(atomic_load(&gAudio.speed), 0.0f, 340.0f);
+          -        float master = aclampf(atomic_load(&gAudio.master), 0.0f, 1.0f);
+          -        float eng = aclampf(atomic_load(&gAudio.engine), 0.0f, 1.0f);
+          -        float fx = aclampf(atomic_load(&gAudio.effects), 0.0f, 1.0f);
+          -        float mute = atomic_load(&gAudio.muted) ? 0.0f : 1.0f;
+          -        // Four-cylinder firing order: rpm/30 Hz. Idle is quiet, full rpm loud.
+          -        double freq = (double)rpm / 30.0;
+          -        double step = 2.0 * M_PI * freq / gAudioRate;
+          -        double step2 = step * 2.02;
+          -        float gain = eng * master * mute * (rpm > 50.0f ? (0.10f + 0.36f * throttle + rpm / 9000.0f * 0.18f) : 0.0f);
+          -        float road = fx * master * mute * (speed / 340.0f) * 0.16f;
+          -        float brakeGain = fx * master * mute * brake * 0.07f;
+          -        for (AVAudioFrameCount i = 0; i < frameCount; i++) {
+          -            gEnginePhase += step;
+          -            gHarmonicPhase += step2;
+          -            if (gEnginePhase > 2.0 * M_PI) gEnginePhase -= 2.0 * M_PI;
+          -            if (gHarmonicPhase > 2.0 * M_PI) gHarmonicPhase -= 2.0 * M_PI;
+          -            gNoiseLcg = gNoiseLcg * 1664525u + 1013904223u;
+          -            float noise = ((float)(gNoiseLcg >> 8) / 8388608.0f) - 1.0f;
+          -            float tone = (float)(sin(gEnginePhase) * 0.75 + sin(gHarmonicPhase) * 0.25);
+          -            float v = tone * gain + noise * (road + brakeGain);
+          -            // Soft clip without allocation; keeps overlapping voices from clipping.
+          -            out[i] = v / (1.0f + fabsf(v));
+          +        if (!frameCount) return noErr;
+          +        if (!outputData || outputData->mNumberBuffers != 2) return kAudio_ParamError;
+          +        for (int k=0; k<2; ++k) {
+          +            AudioBuffer buffer = outputData->mBuffers[k];
+          +            if (buffer.mNumberChannels!=1 || !buffer.mData ||
+          +                buffer.mDataByteSize < frameCount*sizeof(float)) return kAudio_ParamError;
+          +        }
+          +        unsigned current = atomic_load(&gAudio.generation);
+          +        if (current != generation) {
+          +            motor.ready = 0;
+          +            generation = current;
+                   }
+          -        *isSilence = (master <= 0.0f || mute <= 0.0f);
+          +        ACDriveSound drive = {
+          +            .rpm=atomic_load(&gAudio.rpm), .gear=atomic_load(&gAudio.gear),
+          +            .gas=atomic_load(&gAudio.throttle), .brake=atomic_load(&gAudio.brake),
+          +            .speed=atomic_load(&gAudio.speed), .slip=atomic_load(&gAudio.slip),
+          +            .boost=atomic_load(&gAudio.boost), .limit=atomic_load(&gAudio.limit),
+          +            .master=atomic_load(&gAudio.master), .engine=atomic_load(&gAudio.engine),
+          +            .effects=atomic_load(&gAudio.effects), .muted=atomic_load(&gAudio.muted),
+          +            .inside=atomic_load(&gAudio.inside), .cylinders=atomic_load(&gAudio.cylinders),
+          +            .perspective=atomic_load(&gAudio.perspective)
+          +        };
+          +        int silent = acMotorRender(&motor,drive,outputData->mBuffers[0].mData,
+          +                                   outputData->mBuffers[1].mData,frameCount);
+          +        if (isSilence) *isSilence = silent ? YES : NO;
+                   return noErr;
+               }];
+           
+          @@ -201,11 +206,13 @@ int ac_ios_audio_init(char *err, size_t cap) {
+               atomic_store(&gAudio.muted, 0);
+               atomic_store(&gAudio.initialized, 1);
+               atomic_store(&gAudio.running, 1);
+          -    NSLog(@"ac_ios_audio: ready (diagnostic synthesizer, NOT original AC banks)");
+          +    gAudioRequested = YES;
+          +    NSLog(@"ac_ios_audio: ready (stereo, procedural, 48 kHz)");
+               return 0;
+           }
+           
+           void ac_ios_audio_shutdown(void) {
+          +    gAudioRequested = NO;
+               if (gAudioEngine) {
+                   [gAudioEngine stop];
+                   [gAudioEngine detachNode:gAudioSource];
+          @@ -238,7 +245,7 @@ int ac_ios_audio_status(char *buf, size_t cap) {
+               if (!buf || cap == 0) return -1;
+               snprintf(buf, cap,
+          AC_SOUND_EOF
+
+      - name: Write audio patch 3 of 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> audio.patch <<'AC_SOUND_EOF'
+                        "init=%d running=%d failures=%d rpm=%.0f throttle=%.2f brake=%.2f speed=%.1f "
+          -             "master=%.2f engine=%.2f fx=%.2f mute=%d source=diagnostic-synth",
+          +             "master=%.2f engine=%.2f fx=%.2f mute=%d source=stereo-motor",
+                        atomic_load(&gAudio.initialized), atomic_load(&gAudio.running),
+                        atomic_load(&gAudio.failures),
+                        atomic_load(&gAudio.rpm), atomic_load(&gAudio.throttle), atomic_load(&gAudio.brake),
+          @@ -255,6 +262,7 @@ int ac_ios_audio_set(float rpm, float load) {
+           }
+           
+           void ac_ios_audio_suspend(void) {
+          +    gAudioRequested = NO;
+               if (gAudioEngine && atomic_load(&gAudio.running)) {
+                   [gAudioEngine pause];
+                   atomic_store(&gAudio.running, 0);
+          @@ -262,6 +270,7 @@ void ac_ios_audio_suspend(void) {
+           }
+           
+           void ac_ios_audio_resume(void) {
+          +    gAudioRequested = YES;
+               if (gAudioEngine && atomic_load(&gAudio.initialized) && !atomic_load(&gAudio.running)) {
+                   NSError *e = nil;
+                   [gAudioEngine startAndReturnError:&e];
+          diff --git a/rust/ac-ios-runtime/src/lib.rs b/rust/ac-ios-runtime/src/lib.rs
+          index 5a58d7c..0db1799 100644
+          --- a/rust/ac-ios-runtime/src/lib.rs
+          +++ b/rust/ac-ios-runtime/src/lib.rs
+          @@ -326,7 +326,7 @@ pub unsafe extern "C" fn ac_ios_core_session_step(session: *mut c_void, _dt: c_d
+           /// Layout: [0] speed_kmh, [1] rpm, [2] gear, [3] gas, [4] brake, [5] steer,
+           /// [6] completed steps, [7] track loaded (0/1), [8] rpm limit,
+           /// [9..11] body position (x,y,z), [12] mean wheel angular speed (rad/s),
+          -/// [13] steering angle (deg), rest reserved.
+          +/// [13] steering angle (deg), [14] peak loaded wheel slip, [15] turbo boost.
+           ///
+           /// # Safety
+           /// `out` must point to at least 16 writable floats.
+          @@ -357,6 +357,15 @@ pub unsafe extern "C" fn ac_ios_core_session_snapshot(session: *mut c_void, out:
+               let spin: f32 = view.wheel_angular_speed.iter().sum::<f32>() / 4.0;
+               *out.add(12) = spin;
+               *out.add(13) = view.steer_deg;
+          +    // Use the last two reserved slots. Ignore unloaded tyres for the scrub mix.
+          +    let mut slip = 0.0_f32;
+          +    for i in 0..4 {
+          +        if view.wheel_load[i] > 100.0 {
+          +            slip = slip.max(view.wheel_slip[i].abs());
+          +        }
+          +    }
+          +    *out.add(14) = slip;
+          +    *out.add(15) = view.render.turbo_boost;
+           }
+           
+           /// Writes `car@track` into `buf` for the diagnostic HUD.
+          diff --git a/rust/ac-ios-runtime/src/render.rs b/rust/ac-ios-runtime/src/render.rs
+          index 66308cb..1629e76 100644
+          --- a/rust/ac-ios-runtime/src/render.rs
+          +++ b/rust/ac-ios-runtime/src/render.rs
+          @@ -315,6 +315,14 @@ pub unsafe extern "C" fn ac_ios_render_frame(session: *mut c_void) -> c_int {
+               })
+           }
+           
+          +/// Read by the main thread outside rendering. The sound thread never touches STATE.
+          +#[no_mangle]
+          +pub extern "C" fn ac_audio_inside() -> c_int {
+          +    STATE.with(|slot| slot.try_borrow().ok()
+          +        .and_then(|s| s.as_ref().map(|state| state.camera.on_board() as c_int))
+          +        .unwrap_or(0))
+          +}
+          +
+           /// Last draw time in milliseconds (real CPU timing of the renderer draw call).
+           #[no_mangle]
+           pub extern "C" fn ac_ios_render_last_draw_ms() -> f32 {
+          AC_SOUND_EOF
+
+      - name: Write engine audio tests 1 of 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > tests/test_audio.c <<'AC_SOUND_EOF'
+          // SPDX-License-Identifier: GPL-3.0-or-later
+          #include "ACMotor.h"
+          #include <stdio.h>
+          #include <assert.h>
+          #include <time.h>
+          static float left[4098], right[4098];
+          static ACDriveSound standard(void) {
+              return (ACDriveSound){.rpm=4450,.speed=127,.gas=.88f,.gear=4,.limit=8000,
+                  .master=.8f,.engine=.9f,.effects=.7f,.cylinders=8};
+          }
+          static void check_block(ACMotor *m, ACDriveSound d, int size, int silent) {
+              left[0]=right[0]=left[size+1]=right[size+1]=123.25f;
+              int zero=acMotorRender(m,d,left+1,right+1,(size_t)size);
+              if(silent>=0) assert(zero==silent);
+              assert(left[0]==123.25f && right[0]==123.25f);
+              assert(left[size+1]==123.25f && right[size+1]==123.25f);
+              for(int j=1;j<=size;j++) {
+                  assert(isfinite(left[j]) && fabsf(left[j])<=1.f);
+                  assert(isfinite(right[j]) && fabsf(right[j])<=1.f);
+                  if(zero) assert(left[j]==0 && right[j]==0);
+              }
+          }
+          static double rms(ACDriveSound d) {
+              ACMotor m={0};
+              double sum=0;
+              for(int i=0;i<60;i++) {
+                  acMotorRender(&m,d,left,right,800);
+                  for(int j=0;j<800;j++) sum+=left[j]*left[j]+right[j]*right[j];
+              }
+              return sqrt(sum/96000);
+          }
+          static void check_profiles(void) {
+              const int counts[]={4,5,6,8,10,12};
+              for(int k=0;k<6;k++) {
+                  ACMotor m={0};
+                  ACDriveSound d=standard();
+                  d.cylinders=counts[k];
+                  d.rpm=3600; d.gas=1;
+                  unsigned fires=0;
+                  double mono=0, side=0;
+                  for(int i=0;i<48000;i++) {
+                      int j=m.fired;
+                      acMotorRender(&m,d,left,right,1);
+                      fires+=(m.fired!=j);
+                      mono+=(left[0]+right[0])*(left[0]+right[0]);
+                      side+=(left[0]-right[0])*(left[0]-right[0]);
+                  }
+                  assert(fabs((double)fires-30*counts[k])<=2);
+                  assert(mono>100 && side>1 && mono>side);
+                  printf("%d cylinders, %u fires at 3600 rpm. Mono RMS %.3f, side RMS %.3f\n",
+                         counts[k],fires,sqrt(mono/192000),sqrt(side/192000));
+              }
+          }
+          int main(void) {
+              ACDriveSound d=standard();
+              ACMotor m={0};
+              check_block(&m,d,4096,0);
+              d.muted=1; check_block(&m,d,257,1);
+              d.muted=0; d.master=0; check_block(&m,d,128,1);
+              d=standard(); d.rpm=0; d.speed=0; check_block(&m,d,1024,1);
+              d=standard(); d.rpm=NAN; d.speed=INFINITY; d.gear=-INFINITY;
+              check_block(&m,d,200,1);
+              d=standard(); d.limit=NAN; d.gas=NAN; d.brake=-2; d.gear=INFINITY;
+              d.slip=INFINITY; d.boost=-1; d.master=3;
+              check_block(&m,d,1024,0);
+              d=standard(); d.perspective=AC_CLASSIC;
+              check_block(&m,d,300,0);
+              assert(memcmp(left+1,right+1,300*sizeof(float))==0);
+              check_profiles();
+              d=standard(); d.engine=0; d.speed=0;
+              assert(rms(d)==0);
+              d.speed=100; double road=rms(d); d.slip=1.8f;
+              assert(road>.001 && rms(d)>1.5*road);
+              d.effects=0; assert(rms(d)==0);
+              d=standard(); d.inside=1; double inside=rms(d);
+              d.inside=0; double outside=rms(d);
+              assert(inside<outside && inside>.01);
+              d.perspective=AC_INTERIOR; assert(rms(d)==inside);
+              d.inside=1; d.perspective=AC_EXTERIOR; assert(rms(d)==outside);
+              m=(ACMotor){0};
+              d=standard(); d.boost=.85f;
+              check_block(&m,d,4096,0);
+              d.gear=1; check_block(&m,d,200,0);
+              d.gear=5; d.gas=0; check_block(&m,d,256,0);
+              assert(m.gear==5 && m.cut>.4f && m.dump>.4f && m.rasp>.2f);
+              d.inside=1;
+              check_block(&m,d,4096,0); check_block(&m,d,4096,0);
+              assert(m.cabin>.9f && m.cut<.05f);
+              // Even an extended full-load sweep with repeated changes in gear and
+              // perspective must stay finite in irregular callback sizes.
+              size_t samples=0; clock_t start=clock();
+              const int sizes[]={1,17,128,256,511,1024,2047,4096};
+              for(int i=0;i<2400;i++) {
+                  int size=sizes[i%8];
+                  d.rpm=(float)((i*167)%22001); d.gas=i%7?1:0; d.gear=(float)((i/6)%8);
+                  d.slip=(i%11)*.2f; d.inside=(i/75)%2;
+                  d.speed=(float)(i%475); d.boost=(i%7)*.4f;
+                  check_block(&m,d,size,i==0);
+                  samples+=(size_t)size;
+              }
+              printf("Audio OK: %.1fs in %.3fs host CPU time, %lu bytes per motor\n",
+                     samples/48000.,(double)(clock()-start)/CLOCKS_PER_SEC,(unsigned long)sizeof(m));
+              return 0;
+          }
+          AC_SOUND_EOF
+
+      - name: Check and build AC Audio for iPad
+        shell: bash
+        run: bash build.command
+      - name: Save AC Audio
+        uses: actions/upload-artifact@v7
+        with:
+          name: AC-Audio
+          path: AC-Audio-unsigned.ipa
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
